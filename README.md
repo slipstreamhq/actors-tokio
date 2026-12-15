@@ -78,6 +78,7 @@ async fn main() {
 
 ## Features
 
+- `macros`: enables `#[actor_protocol]` to generate message enums, `Actor` dispatch, typed handle/region client traits, and optional `RemoteCodec` implementations.
 - `stream`: pull-backpressured streaming stages, fused DSL, event-time windows, `SharedSourceQueue`, `SharedKillSwitch`.
 - `postcard`: `#![no_std]` `PostcardCodec`.
 - `serde-json`: `JsonCodec`.

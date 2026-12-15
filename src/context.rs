@@ -2,7 +2,7 @@
 //! [`StateContext`], and [`FnContext`] (cross-shard `self_ref`, watching,
 //! bidirectional linking, child spawning, and `spawn_blocking` offload).
 
-use std::{cell::RefCell, rc::Rc, sync::Arc};
+use std::{rc::Rc, sync::Arc};
 
 use actor_core::{
     Actor, ActorConfig, ActorContext, DurableStateActor, FnContext, FsmContext, LinkHandle,
@@ -262,25 +262,11 @@ impl<A: Actor> TokioContextExt<A> for ActorContext<A> {
         T: Send + 'static,
         Map: FnOnce(T) -> A::Msg + 'static,
     {
-        let handle_slot: Rc<RefCell<Option<TimerHandle>>> = Rc::new(RefCell::new(None));
-        let slot_for_fut = Rc::clone(&handle_slot);
-        let handle = self.pipe_to_self_keyed(
+        self.pipe_to_self_keyed_opt(
             key,
-            async move {
-                match tokio::task::spawn_blocking(work).await {
-                    Ok(val) => val,
-                    Err(_) => {
-                        if let Some(h) = slot_for_fut.borrow().as_ref() {
-                            h.cancel();
-                        }
-                        core::future::pending().await
-                    }
-                }
-            },
-            map,
-        );
-        *handle_slot.borrow_mut() = Some(handle.clone());
-        handle
+            async move { tokio::task::spawn_blocking(work).await.ok() },
+            move |opt| opt.map(map),
+        )
     }
 
     fn pipe_blocking_catch_keyed<F, T, Map>(
@@ -410,25 +396,11 @@ impl<D: DurableStateActor> TokioStateContextExt<D> for StateContext<'_, D> {
         T: Send + 'static,
         Map: FnOnce(T) -> D::Msg + 'static,
     {
-        let handle_slot: Rc<RefCell<Option<TimerHandle>>> = Rc::new(RefCell::new(None));
-        let slot_for_fut = Rc::clone(&handle_slot);
-        let handle = self.pipe_to_self_keyed(
+        self.pipe_to_self_keyed_opt(
             key,
-            async move {
-                match tokio::task::spawn_blocking(work).await {
-                    Ok(val) => val,
-                    Err(_) => {
-                        if let Some(h) = slot_for_fut.borrow().as_ref() {
-                            h.cancel();
-                        }
-                        core::future::pending().await
-                    }
-                }
-            },
-            map,
-        );
-        *handle_slot.borrow_mut() = Some(handle.clone());
-        handle
+            async move { tokio::task::spawn_blocking(work).await.ok() },
+            move |opt| opt.map(map),
+        )
     }
 }
 
@@ -508,24 +480,10 @@ impl<M: 'static> TokioFnContextExt<M> for FnContext<'_, M> {
         T: Send + 'static,
         Map: FnOnce(T) -> M + 'static,
     {
-        let handle_slot: Rc<RefCell<Option<TimerHandle>>> = Rc::new(RefCell::new(None));
-        let slot_for_fut = Rc::clone(&handle_slot);
-        let handle = self.pipe_to_self_keyed(
+        self.pipe_to_self_keyed_opt(
             key,
-            async move {
-                match tokio::task::spawn_blocking(work).await {
-                    Ok(val) => val,
-                    Err(_) => {
-                        if let Some(h) = slot_for_fut.borrow().as_ref() {
-                            h.cancel();
-                        }
-                        core::future::pending().await
-                    }
-                }
-            },
-            map,
-        );
-        *handle_slot.borrow_mut() = Some(handle.clone());
-        handle
+            async move { tokio::task::spawn_blocking(work).await.ok() },
+            move |opt| opt.map(map),
+        )
     }
 }

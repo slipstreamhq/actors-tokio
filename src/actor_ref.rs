@@ -11,9 +11,9 @@ use core::{
 use std::sync::Arc;
 
 use actor_core::{
-    ActorId, ActorSysStatus, AskError, MailboxMetrics, ReplyChannel, ReplyTo, SendError,
-    SharedMailboxTx, SharedSendFuture, SharedWatchCallback, SystemSignal, TraceContext,
-    TrySendError, WatcherId,
+    ActorId, ActorSysStatus, ActorTarget, AskError, MailboxMetrics, ReplyChannel, ReplyTo,
+    SendError, SharedMailboxTx, SharedSendFuture, SharedWatchCallback, SystemSignal,
+    TimedActorTarget, TraceContext, TrySendError, WatcherId,
 };
 
 use crate::runtime::tokio_timeout;
@@ -389,6 +389,20 @@ impl<M: Send + 'static> Recipient<M> {
         rx.await
     }
 
+    /// Non-blockingly enqueues a typed request through the adapter and awaits its reply if space
+    /// was available.
+    pub async fn try_ask<R: Send + 'static>(
+        &self,
+        make_msg: impl FnOnce(ReplyTo<R>) -> M,
+    ) -> Result<R, AskError> {
+        let (reply, rx) = ReplyTo::channel();
+        match self.try_tell(make_msg(reply)) {
+            Ok(()) => rx.await,
+            Err(TrySendError::Full(())) => Err(AskError::Full),
+            Err(TrySendError::Closed(()) | TrySendError::Unavailable) => Err(AskError::Closed),
+        }
+    }
+
     /// Sends a typed request through the adapter with a whole-operation Tokio deadline.
     pub async fn ask_timeout<R: Send + 'static>(
         &self,
@@ -411,5 +425,100 @@ impl<M: Send + 'static> Recipient<M> {
     #[inline]
     pub fn unwatch(&self, id: WatcherId) -> bool {
         self.inner.unwatch(id)
+    }
+}
+
+impl<M> ActorTarget<M> for ActorRef<M> {
+    type TellErrorPayload = M;
+
+    #[inline]
+    fn tell_msg(&self, msg: M) -> impl Future<Output = Result<(), SendError<M>>> {
+        self.tell(msg)
+    }
+
+    #[inline]
+    fn try_tell_msg(&self, msg: M) -> Result<(), TrySendError<M>> {
+        self.try_tell(msg)
+    }
+
+    #[inline]
+    fn ask_msg<C: ReplyChannel>(
+        &self,
+        make_msg: impl FnOnce(C) -> M,
+    ) -> impl Future<Output = Result<C::Output, AskError>> {
+        self.ask_with(make_msg)
+    }
+
+    async fn try_ask_msg<C: ReplyChannel>(
+        &self,
+        make_msg: impl FnOnce(C) -> M,
+    ) -> Result<C::Output, AskError> {
+        let (reply, rx) = C::channel();
+        match self.try_tell(make_msg(reply)) {
+            Ok(()) => rx.await,
+            Err(TrySendError::Full(_)) => Err(AskError::Full),
+            Err(TrySendError::Closed(_) | TrySendError::Unavailable) => Err(AskError::Closed),
+        }
+    }
+}
+
+impl<M> TimedActorTarget<M> for ActorRef<M> {
+    async fn ask_msg_timeout<C: ReplyChannel>(
+        &self,
+        duration: Duration,
+        make_msg: impl FnOnce(C) -> M,
+    ) -> Result<C::Output, AskError> {
+        tokio_timeout(duration, self.ask_with(make_msg))
+            .await
+            .unwrap_or(Err(AskError::TimedOut(duration)))
+    }
+}
+
+impl<M: Send + 'static> ActorTarget<M> for Recipient<M> {
+    type TellErrorPayload = ();
+
+    #[inline]
+    fn tell_msg(&self, msg: M) -> impl Future<Output = Result<(), SendError<()>>> {
+        self.tell(msg)
+    }
+
+    #[inline]
+    fn try_tell_msg(&self, msg: M) -> Result<(), TrySendError<()>> {
+        self.try_tell(msg)
+    }
+
+    async fn ask_msg<C: ReplyChannel>(
+        &self,
+        make_msg: impl FnOnce(C) -> M,
+    ) -> Result<C::Output, AskError> {
+        let (reply, rx) = C::channel();
+        self.tell(make_msg(reply))
+            .await
+            .map_err(|_| AskError::Closed)?;
+        rx.await
+    }
+
+    async fn try_ask_msg<C: ReplyChannel>(
+        &self,
+        make_msg: impl FnOnce(C) -> M,
+    ) -> Result<C::Output, AskError> {
+        let (reply, rx) = C::channel();
+        match self.try_tell(make_msg(reply)) {
+            Ok(()) => rx.await,
+            Err(TrySendError::Full(())) => Err(AskError::Full),
+            Err(TrySendError::Closed(()) | TrySendError::Unavailable) => Err(AskError::Closed),
+        }
+    }
+}
+
+impl<M: Send + 'static> TimedActorTarget<M> for Recipient<M> {
+    async fn ask_msg_timeout<C: ReplyChannel>(
+        &self,
+        duration: Duration,
+        make_msg: impl FnOnce(C) -> M,
+    ) -> Result<C::Output, AskError> {
+        tokio_timeout(duration, self.ask_msg(make_msg))
+            .await
+            .unwrap_or(Err(AskError::TimedOut(duration)))
     }
 }

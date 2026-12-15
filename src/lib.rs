@@ -70,10 +70,10 @@ pub use actor_core::SharedCancelHandle;
 
 pub use actor_core::{
     Actor, ActorConfig, ActorContext, ActorId, ActorIdGenerator, ActorMailboxEntry, ActorRuntime,
-    ActorSysStatus, AskError, AskRemoteCodec, AsyncFnActor, ChildRestart, ChildSnapshot,
-    ClusterEvent, ClusterObserverSnapshot, Codec, CodecError, ConflictAction, ConsistentHashRing,
-    ConsumerConfirmEvent, ConsumerDecision, CorrelationId, Crdt, CrdtData, CrdtDot, CrdtKind,
-    CreditError, CreditProtocolViolation, CreditWindow, DEFAULT_MAX_FRAME_BYTES,
+    ActorSysStatus, ActorTarget, AskError, AskRemoteCodec, AsyncFnActor, ChildRestart,
+    ChildSnapshot, ClusterEvent, ClusterObserverSnapshot, Codec, CodecError, ConflictAction,
+    ConsistentHashRing, ConsumerConfirmEvent, ConsumerDecision, CorrelationId, Crdt, CrdtData,
+    CrdtDot, CrdtKind, CreditError, CreditProtocolViolation, CreditWindow, DEFAULT_MAX_FRAME_BYTES,
     DEFAULT_MAX_TRACKED_PRODUCERS, DEFAULT_REMOTE_MAX_FRAME_BYTES, DEFAULT_VIRTUAL_NODES,
     DeadLetterEvent, DeadLetterHook, DeadLetterReason, DecodedSnapshot, DecodedWalFrame,
     DelayedJournal, DeliveryAck, DeliveryAckCodec, DeliveryEnvelope, DeliveryOutcome, DownEvent,
@@ -107,11 +107,11 @@ pub use actor_core::{
     REMOTE_PROTOCOL_MAGIC, REMOTE_PROTOCOL_VERSION, RaftAction, RaftConfig, RaftLogEntry,
     RaftObserverSnapshot, RaftPersistentState, RaftRole, RaftSnapshotData, RaftTopologyNode,
     RawBytesCodec, RawReplySender, ReceptionistError, RecoveryMode, RegionId,
-    RegionObserverSnapshot, ReliableConsumerState, ReliableDeliveryError, ReliableProducerConfig,
-    ReliableProducerState, ReminderRecord, ReminderScheduler, ReminderStore, ReminderTick,
-    RemoteAsk, RemoteCodec, RemoteDecodeContext, RemoteEncodeContext, RemoteErrorCode,
-    RemoteMessage, ReplyChannel, ReplyCorrelationTable, ReplyFuture, ReplySink, ReplyTo,
-    RestartPolicy, RouteEpoch, RouteRejection, RouterError, RoutingStrategy, RunnerHooks,
+    RegionObserverSnapshot, RegionTarget, ReliableConsumerState, ReliableDeliveryError,
+    ReliableProducerConfig, ReliableProducerState, ReminderRecord, ReminderScheduler,
+    ReminderStore, ReminderTick, RemoteAsk, RemoteCodec, RemoteDecodeContext, RemoteEncodeContext,
+    RemoteErrorCode, RemoteMessage, ReplyChannel, ReplyCorrelationTable, ReplyFuture, ReplySink,
+    ReplyTo, RestartPolicy, RouteEpoch, RouteRejection, RouterError, RoutingStrategy, RunnerHooks,
     SelfMsgSender, SendDeadLetterHook, SendError, SendSignalSender, ServiceKey, ShardError,
     ShardId, ShardObserverSnapshot, ShardServices, SharedKillFuture, SharedMailboxRx,
     SharedMailboxTx, SharedRecvFuture, SharedRecvSystemFuture, SharedRecvTracedFuture,
@@ -123,20 +123,20 @@ pub use actor_core::{
     TABLET_STATE_BATCH_MAGIC, TABLET_STATE_BATCH_VERSION, TRACE_CONTEXT_WIRE_LEN,
     TRACEPARENT_V0_LEN, TabletId, TabletMigration, TabletOwner, TabletSnapshotTransfer,
     TabletStateBatch, TabletTable, TabletWalEntityTransfer, TabletWalEventTransfer,
-    TaggedEventEnvelope, TaggedEventStream, TellMode, TimerHandle, Topic, TopologyCommand,
-    TopologyEffect, TopologyProvider, TopologyStateMachine, TraceContext, TraceError, TraceFlags,
-    TraceId, TraceScopeGuard, TreeStrategy, TrySendError, U32Codec, U64Codec, UnitCodec,
-    WIRE_FLAG_CONTROL_PRIORITY, WIRE_FLAG_CRC32C, WIRE_FLAG_TRACE_CONTEXT, WalFormatError,
-    WalRecordKind, WalScanResult, WalTagIter, WatcherId, WireError, WireFrame, WireHeader,
-    advance_periodic_due, crc32c, crc32c_update, current_trace_context, decode_crdt_data,
-    decode_frame, decode_frame_body, decode_frame_body_with_trace, decode_frame_header,
-    decode_frame_with_trace, decode_offset_file, decode_raft_state, decode_reminders_snapshot,
-    decode_reply, decode_tablet_state_batch, encode_crdt_data, encode_frame,
-    encode_frame_with_trace, encode_offset_file, encode_raft_state, encode_reminders_snapshot,
-    encode_reply, encode_tablet_state_batch, encode_tagged_event_frame, enter_trace_context,
-    local_mailbox, local_mailbox_with_dead_letters, local_priority_mailbox, offset_filename_stem,
-    pack_tablet_state_batches, run_actor, shared_mailbox, shared_mailbox_with_dead_letters,
-    shared_priority_mailbox, timeout, with_trace_context,
+    TaggedEventEnvelope, TaggedEventStream, TellMode, TimedActorTarget, TimedRegionTarget,
+    TimerHandle, Topic, TopologyCommand, TopologyEffect, TopologyProvider, TopologyStateMachine,
+    TraceContext, TraceError, TraceFlags, TraceId, TraceScopeGuard, TreeStrategy, TrySendError,
+    U32Codec, U64Codec, UnitCodec, WIRE_FLAG_CONTROL_PRIORITY, WIRE_FLAG_CRC32C,
+    WIRE_FLAG_TRACE_CONTEXT, WalFormatError, WalRecordKind, WalScanResult, WalTagIter, WatcherId,
+    WireError, WireFrame, WireHeader, advance_periodic_due, crc32c, crc32c_update,
+    current_trace_context, decode_crdt_data, decode_frame, decode_frame_body,
+    decode_frame_body_with_trace, decode_frame_header, decode_frame_with_trace, decode_offset_file,
+    decode_raft_state, decode_reminders_snapshot, decode_reply, decode_tablet_state_batch,
+    encode_crdt_data, encode_frame, encode_frame_with_trace, encode_offset_file, encode_raft_state,
+    encode_reminders_snapshot, encode_reply, encode_tablet_state_batch, encode_tagged_event_frame,
+    enter_trace_context, local_mailbox, local_mailbox_with_dead_letters, local_priority_mailbox,
+    offset_filename_stem, pack_tablet_state_batches, run_actor, shared_mailbox,
+    shared_mailbox_with_dead_letters, shared_priority_mailbox, timeout, with_trace_context,
 };
 
 #[cfg(feature = "stream")]
@@ -171,30 +171,33 @@ pub use actor_core::{PostcardCodec, decode_reply_postcard, encode_reply_postcard
 #[cfg(feature = "serde-json")]
 pub use actor_core::{JsonCodec, decode_reply_json, encode_reply_json};
 
+#[cfg(feature = "macros")]
+pub use actor_core_macros::tokio_actor_protocol as actor_protocol;
+
 /// Commonly used types for writing thread-per-core actors on Tokio `LocalSet`.
 pub mod prelude {
     pub use crate::{
         Actor, ActorConfig, ActorContext, ActorId, ActorMailboxEntry, ActorRef, ActorSysStatus,
-        AskError, AsyncFnActor, BlockingActorError, BlockingError, BlockingFnActor, ChildRestart,
-        ChildSnapshot, Codec, CodecError, ConflictAction, ConsistentHashRing, ConsumerConfirmEvent,
-        ConsumerDecision, Crdt, CrdtData, CrdtDot, CrdtKind, DeadLetterEvent, DeadLetterReason,
-        DeliveryAck, DeliveryAckCodec, DeliveryEnvelope, DownEvent, DurableStateActor,
-        DurableStateAdapter, DurableStateConfig, DurableStateError, DynamicChildError,
-        DynamicChildSpec, EntityConfig, EntityLifecycleState, EntityObserverEntry, EventBus,
-        EventEnvelope, EventJournal, ExitReason, FlushMode, FnActor, FnContext, FsmAdapter,
-        FsmConfig, FsmContext, FsmEffect, FsmEnterEffect, GCounter, GroupRouter, HashPartitioner,
-        HeirError, HeirGuard, HeirSlot, InMemoryJournal, InMemoryOffsetStore,
-        InMemoryReminderStore, InMemoryStateStore, Incarnation, JournalError, LWWMap, LWWRegister,
-        LinkHandle, Listing, LocalActorSystem, LocalEventBus, LocalGroupRouter,
-        LocalPersistentTerm, LocalReceptionist, LocalRecipient, LocalRef, LocalReplyTo,
-        LocalShardRegion, LocalTermReader, LocalTestProbe, MailboxConfig, MailboxMetrics,
-        MessagePriority, NodeId, NoopSnapshotStore, ORSet, OverflowPolicy, PNCounter, PanicPolicy,
-        Partitioner, PersistActorError, PersistContext, PersistEffect, PersistenceConfig,
-        PersistenceId, PersistentActor, PersistentActorAdapter, PersistentTerm, PoolConfig,
-        PoolRouter, ProbeError, ProducerEvent, ProjectionConfig, ProjectionError,
+        ActorTarget, AskError, AsyncFnActor, BlockingActorError, BlockingError, BlockingFnActor,
+        ChildRestart, ChildSnapshot, Codec, CodecError, ConflictAction, ConsistentHashRing,
+        ConsumerConfirmEvent, ConsumerDecision, Crdt, CrdtData, CrdtDot, CrdtKind, DeadLetterEvent,
+        DeadLetterReason, DeliveryAck, DeliveryAckCodec, DeliveryEnvelope, DownEvent,
+        DurableStateActor, DurableStateAdapter, DurableStateConfig, DurableStateError,
+        DynamicChildError, DynamicChildSpec, EntityConfig, EntityLifecycleState,
+        EntityObserverEntry, EventBus, EventEnvelope, EventJournal, ExitReason, FlushMode, FnActor,
+        FnContext, FsmAdapter, FsmConfig, FsmContext, FsmEffect, FsmEnterEffect, GCounter,
+        GroupRouter, HashPartitioner, HeirError, HeirGuard, HeirSlot, InMemoryJournal,
+        InMemoryOffsetStore, InMemoryReminderStore, InMemoryStateStore, Incarnation, JournalError,
+        LWWMap, LWWRegister, LinkHandle, Listing, LocalActorSystem, LocalEventBus,
+        LocalGroupRouter, LocalPersistentTerm, LocalReceptionist, LocalRecipient, LocalRef,
+        LocalReplyTo, LocalShardRegion, LocalTermReader, LocalTestProbe, MailboxConfig,
+        MailboxMetrics, MessagePriority, NodeId, NoopSnapshotStore, ORSet, OverflowPolicy,
+        PNCounter, PanicPolicy, Partitioner, PersistActorError, PersistContext, PersistEffect,
+        PersistenceConfig, PersistenceId, PersistentActor, PersistentActorAdapter, PersistentTerm,
+        PoolConfig, PoolRouter, ProbeError, ProducerEvent, ProjectionConfig, ProjectionError,
         ProjectionHandler, ProjectionOffset, ProjectionOffsetStore, ProjectionRunner, PubSubError,
         RawBytesCodec, Receptionist, ReceptionistError, Recipient, RecoveryMode,
-        RegionObserverSnapshot, ReliableConsumerState, ReliableDeliveryError,
+        RegionObserverSnapshot, RegionTarget, ReliableConsumerState, ReliableDeliveryError,
         ReliableProducerConfig, ReliableProducerState, ReminderRecord, ReminderScheduler,
         ReminderStore, ReminderTick, ReplyTo, RestartPolicy, RouterError, RoutingStrategy,
         SendError, ServiceKey, ShardEndpoint, ShardError, ShardId, ShardObserverSnapshot,
@@ -204,11 +207,12 @@ pub mod prelude {
         StdPanicBoundary, StoredState, SubscriptionId, SupervisionStrategy, SupervisorActor,
         SupervisorBuilder, SupervisorConfig, SupervisorError, SupervisorHandle, SupervisorMsg,
         SystemMetrics, SystemObserverSnapshot, SystemSignal, TaggedEventEnvelope,
-        TaggedEventStream, TaskGate, TestProbe, TimerHandle, TokioContextExt, TokioFnContextExt,
-        TokioFsmContextExt, TokioLocalRuntime, TokioPersistContextExt, TokioStateContextExt,
-        TokioSupervisorExt, TokioSupervisorHandleExt, Topic, TraceContext, TraceError, TraceFlags,
-        TraceId, TraceScopeGuard, TreeStrategy, TrySendError, current_trace_context,
-        enter_trace_context, run_blocking_catch, spawn_shard_endpoint, with_trace_context,
+        TaggedEventStream, TaskGate, TestProbe, TimedActorTarget, TimedRegionTarget, TimerHandle,
+        TokioContextExt, TokioFnContextExt, TokioFsmContextExt, TokioLocalRuntime,
+        TokioPersistContextExt, TokioStateContextExt, TokioSupervisorExt, TokioSupervisorHandleExt,
+        Topic, TraceContext, TraceError, TraceFlags, TraceId, TraceScopeGuard, TreeStrategy,
+        TrySendError, current_trace_context, enter_trace_context, run_blocking_catch,
+        spawn_shard_endpoint, with_trace_context,
     };
 
     #[cfg(feature = "stream")]
@@ -237,4 +241,7 @@ pub mod prelude {
 
     #[cfg(feature = "serde-json")]
     pub use crate::{JsonCodec, decode_reply_json, encode_reply_json};
+
+    #[cfg(feature = "macros")]
+    pub use crate::actor_protocol;
 }

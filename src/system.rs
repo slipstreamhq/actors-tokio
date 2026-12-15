@@ -185,6 +185,17 @@ impl LocalActorSystem {
         self.spawn_local(move || opt.take().expect("FnActor spawns once"))
     }
 
+    /// Spawns a cross-shard-reachable closure actor (`FnActor`) returning an [`ActorRef<M>`].
+    pub fn spawn_fn_shared<M, E, F>(&self, handler: F) -> ActorRef<M>
+    where
+        M: Send + 'static,
+        E: fmt::Display + 'static,
+        F: FnMut(M, &mut FnContext<'_, M>) -> Result<(), E> + 'static,
+    {
+        let mut opt = Some(FnActor::new(handler));
+        self.spawn(move || opt.take().expect("FnActor spawns once"))
+    }
+
     /// Spawns a shard-local `!Send` async closure actor (`AsyncFnActor`) with zero boxing.
     pub fn spawn_async_fn<M, E, F, Fut>(&self, handler: F) -> LocalRef<M>
     where
@@ -195,6 +206,19 @@ impl LocalActorSystem {
     {
         let mut opt = Some(AsyncFnActor::new(handler));
         self.spawn_local(move || opt.take().expect("AsyncFnActor spawns once"))
+    }
+
+    /// Spawns a cross-shard-reachable `!Send` async closure actor (`AsyncFnActor`)
+    /// returning an [`ActorRef<M>`].
+    pub fn spawn_async_fn_shared<M, E, F, Fut>(&self, handler: F) -> ActorRef<M>
+    where
+        M: Send + 'static,
+        E: fmt::Display + 'static,
+        Fut: Future<Output = Result<(), E>> + 'static,
+        F: FnMut(M) -> Fut + 'static,
+    {
+        let mut opt = Some(AsyncFnActor::new(handler));
+        self.spawn(move || opt.take().expect("AsyncFnActor spawns once"))
     }
 
     /// Spawns a cross-shard-reachable [`BlockingFnActor`] offloading every message onto

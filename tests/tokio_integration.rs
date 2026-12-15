@@ -1239,3 +1239,102 @@ mod stream_tests {
         sys.shutdown().await;
     }
 }
+
+// ============================================================================
+// 7. Ergonomics: `#[actor_protocol]` macro & `spawn_fn_shared` / `spawn_async_fn_shared`
+// ============================================================================
+
+#[cfg(feature = "macros")]
+mod macro_tests {
+    use std::time::Duration;
+
+    use actors_tokio::prelude::*;
+
+    struct LedgerActor {
+        balance: i64,
+    }
+
+    #[actor_protocol(pub, msg = LedgerMsg, client = LedgerClient, region = LedgerRegion, remote = LedgerCodec)]
+    impl LedgerActor {
+        #[ask]
+        async fn credit(&mut self, amount: i64) -> i64 {
+            self.balance += amount;
+            self.balance
+        }
+
+        #[ask]
+        fn balance(&self) -> i64 {
+            self.balance
+        }
+
+        #[tell]
+        fn reset(&mut self) {
+            self.balance = 0;
+        }
+    }
+
+    #[tokio::test]
+    async fn actor_protocol_macro_works_across_actor_ref_recipient_and_shard_region() {
+        let sys = ShardedSystem::builder(4).start().unwrap();
+
+        // 1. Multi-shard ShardRegion with generated LedgerRegion + LedgerRegionTimeout
+        let ledgers = sys
+            .start_region(EntityConfig::default(), |_id: &u64| LedgerActor {
+                balance: 0,
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(ledgers.credit(42u64, 150).await.unwrap(), 150);
+        assert_eq!(
+            ledgers
+                .balance_timeout(42u64, Duration::from_secs(1))
+                .await
+                .unwrap(),
+            150
+        );
+        ledgers.reset(42u64).await.unwrap();
+        assert_eq!(ledgers.balance(42u64).await.unwrap(), 0);
+
+        // 2. Direct ActorRef + Recipient with generated LedgerClient + LedgerClientTimeout
+        let direct = ledgers.entity_ref(42u64).await.unwrap();
+        assert_eq!(direct.credit(75).await.unwrap(), 75);
+        assert_eq!(
+            direct
+                .balance_timeout(Duration::from_secs(1))
+                .await
+                .unwrap(),
+            75
+        );
+        let recipient: Recipient<LedgerMsg> = direct.recipient(|m| m);
+        assert_eq!(recipient.balance().await.unwrap(), 75);
+        recipient.reset().await.unwrap();
+        assert_eq!(recipient.balance().await.unwrap(), 0);
+
+        // 3. spawn_fn_shared & spawn_async_fn_shared ergonomics
+        let fn_shared = sys
+            .exec_on_shard(ShardId(0), |local| {
+                local.spawn_fn_shared(|(x, reply): (u32, ReplyTo<u32>), _ctx| {
+                    let _ = reply.send(x + 1);
+                    Ok::<(), std::convert::Infallible>(())
+                })
+            })
+            .await
+            .unwrap();
+        assert_eq!(fn_shared.ask(|r| (41, r)).await.unwrap(), 42);
+
+        let async_shared = sys
+            .exec_on_shard(ShardId(1), |local| {
+                local.spawn_async_fn_shared(|(x, reply): (u32, ReplyTo<u32>)| async move {
+                    tokio::task::yield_now().await;
+                    let _ = reply.send(x * 3);
+                    Ok::<(), std::convert::Infallible>(())
+                })
+            })
+            .await
+            .unwrap();
+        assert_eq!(async_shared.ask(|r| (14, r)).await.unwrap(), 42);
+
+        sys.shutdown().await;
+    }
+}

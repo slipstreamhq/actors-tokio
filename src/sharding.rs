@@ -14,9 +14,9 @@ use std::{
 use actor_core::{
     Actor, ActorConfig, ActorContext, ActorRuntime, AskError, EntityConfig, EntityLifecycleState,
     EntityObserverEntry, ExitReason, HashPartitioner, MAX_OBSERVER_TOP_ENTRIES, MailboxConfig,
-    MailboxMetrics, PanicPolicy, Partitioner, RegionObserverSnapshot, ReplyFuture, ReplyTo,
-    RunnerHooks, SendError, ShardError, ShardId, SignalSender, StdPanicBoundary, TraceContext,
-    TrySendError, run_actor, shared_mailbox,
+    MailboxMetrics, PanicPolicy, Partitioner, RegionObserverSnapshot, RegionTarget, ReplyChannel,
+    ReplyFuture, ReplyTo, RunnerHooks, SendError, ShardError, ShardId, SignalSender,
+    StdPanicBoundary, TimedRegionTarget, TraceContext, TrySendError, run_actor, shared_mailbox,
 };
 
 use crate::{
@@ -1150,5 +1150,59 @@ where
         for idx in 0..self.transport.num_shards() {
             self.transport.shutdown_shard(ShardId(idx as u16)).await;
         }
+    }
+}
+
+impl<Id, M, T, P> RegionTarget<Id, M> for ShardRegion<Id, M, T, P>
+where
+    Id: Ord + Clone + Send + Sync + 'static,
+    M: Send + 'static,
+    T: ShardTransport<Id, M>,
+    P: Partitioner<Id>,
+{
+    #[inline]
+    fn tell_entity(&self, id: Id, msg: M) -> impl Future<Output = Result<(), ShardError<M>>> {
+        self.tell(id, msg)
+    }
+
+    #[inline]
+    fn try_tell_entity(&self, id: Id, msg: M) -> impl Future<Output = Result<(), ShardError<M>>> {
+        self.try_tell(id, msg)
+    }
+
+    async fn ask_entity<C: ReplyChannel>(
+        &self,
+        id: Id,
+        make_msg: impl FnOnce(C) -> M,
+    ) -> Result<C::Output, AskError> {
+        let (reply, rx) = C::channel();
+        self.tell(id, make_msg(reply))
+            .await
+            .map_err(|err| match err {
+                ShardError::Full(_) => AskError::Full,
+                ShardError::Closed(_)
+                | ShardError::Unavailable
+                | ShardError::InvalidShard { .. } => AskError::Closed,
+            })?;
+        rx.await
+    }
+}
+
+impl<Id, M, T, P> TimedRegionTarget<Id, M> for ShardRegion<Id, M, T, P>
+where
+    Id: Ord + Clone + Send + Sync + 'static,
+    M: Send + 'static,
+    T: ShardTransport<Id, M>,
+    P: Partitioner<Id>,
+{
+    async fn ask_entity_timeout<C: ReplyChannel>(
+        &self,
+        id: Id,
+        duration: Duration,
+        make_msg: impl FnOnce(C) -> M,
+    ) -> Result<C::Output, AskError> {
+        tokio_timeout(duration, self.ask_entity(id, make_msg))
+            .await
+            .unwrap_or(Err(AskError::TimedOut(duration)))
     }
 }
