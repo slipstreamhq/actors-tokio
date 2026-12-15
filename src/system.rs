@@ -6,6 +6,7 @@ use std::{
     any::Any,
     cell::RefCell,
     collections::BTreeMap,
+    path::Path,
     rc::Rc,
     sync::{
         Arc,
@@ -15,9 +16,9 @@ use std::{
 
 use actor_core::{
     Actor, ActorConfig, ActorId, ActorIdGenerator, ActorMailboxEntry, ActorRuntime, ActorSysStatus,
-    AskError, AsyncFnActor, DeadLetterHook, DurableStateActor, DurableStateAdapter,
+    AskError, AsyncFnActor, Codec, DeadLetterHook, DurableStateActor, DurableStateAdapter,
     DurableStateConfig, DynamicChildError, EntityConfig, EventJournal, ExitReason, FnActor,
-    FnContext, FsmAdapter, FsmConfig, LocalEventBus, LocalMailboxRx, LocalMailboxTx,
+    FnContext, FsmAdapter, FsmConfig, JournalError, LocalEventBus, LocalMailboxRx, LocalMailboxTx,
     LocalReceptionist, LocalRef, LocalShardRegion, MAX_OBSERVER_TOP_ENTRIES, MailboxMetrics,
     MessagePriority, NodeId, PanicPolicy, PersistenceConfig, PersistentActor,
     PersistentActorAdapter, RegionObserverSnapshot, ReplyTo, RunnerHooks, SendDeadLetterHook,
@@ -30,6 +31,7 @@ use actor_core::{
 use crate::{
     actor_ref::ActorRef,
     blocking::BlockingFnActor,
+    persistence::{LocalWalBundle, TokioWal, WalConfig},
     persistent_term::{LocalTermReader, LocalTermSlot},
     pool::{PoolConfig, PoolRouter},
     runtime::{TaskGate, TokioLocalRuntime, tokio_timeout},
@@ -172,6 +174,61 @@ impl LocalActorSystem {
     #[inline]
     pub fn services(&self) -> &ShardServices {
         &self.inner.services
+    }
+
+    /// Opens (or reuses the already-registered) per-shard [`LocalWalBundle`] under
+    /// `base_dir/shard-{id}`, attaches graceful shutdown WAL flushing automatically, and
+    /// registers [`LocalWalBundle`], [`TokioWal`], and [`crate::TokioSnapshotStore`]
+    /// in this shard's [`ShardServices`].
+    pub async fn ensure_local_wal(
+        &self,
+        base_dir: impl AsRef<Path>,
+        wal_config: WalConfig,
+    ) -> Result<LocalWalBundle, JournalError> {
+        if let Some(existing) = self.service::<LocalWalBundle>() {
+            return Ok((*existing).clone());
+        }
+        let shard_dir = base_dir
+            .as_ref()
+            .join(format!("shard-{}", self.inner.shard.as_u16()));
+        let bundle = LocalWalBundle::open(&shard_dir, wal_config).await?;
+        self.attach_wal(bundle.wal());
+        self.provide_service(bundle.wal().clone());
+        self.provide_service(bundle.snapshots().clone());
+        self.provide_service(bundle.clone());
+        Ok(bundle)
+    }
+
+    /// Spawns a cross-shard-reachable [`PersistentActor`] backed by the [`LocalWalBundle`]
+    /// registered on this shard via [`Self::ensure_local_wal`] or [`Self::provide_service`].
+    pub fn spawn_persistent_wal<P, C, F>(
+        &self,
+        actor_config: ActorConfig,
+        persistence_config: PersistenceConfig,
+        codec: C,
+        mut factory: F,
+    ) -> Result<ActorRef<P::Command>, JournalError>
+    where
+        P: PersistentActor,
+        P::Command: Send,
+        C: Codec<P::Event> + Codec<P::State> + Clone + 'static,
+        F: FnMut() -> P + 'static,
+    {
+        let bundle = self.service::<LocalWalBundle>().ok_or_else(|| {
+            JournalError::Io(String::from(
+                "no LocalWalBundle registered on this shard: call ensure_local_wal() or ShardedSystemBuilder::with_local_wal()",
+            ))
+        })?;
+        let journal = bundle.typed_journal::<P::Event, C>(codec.clone());
+        let snaps = bundle.typed_snapshots::<P::State, C>(codec);
+        Ok(self.spawn_with(actor_config, move || {
+            PersistentActorAdapter::new(
+                factory(),
+                journal.clone(),
+                snaps.clone(),
+                persistence_config,
+            )
+        }))
     }
 
     /// Spawns a shard-local closure actor (`FnActor`) with [`FnContext`] access.
@@ -465,6 +522,15 @@ impl LocalActorSystem {
             .async_cleanups
             .borrow_mut()
             .push(Box::new(move || Box::pin(hook())));
+    }
+
+    /// Registers a shard-local [`TokioWal`] to be flushed and closed cleanly
+    /// after all actors on this shard stop during shutdown.
+    pub fn attach_wal(&self, wal: &TokioWal) {
+        let wal = wal.clone();
+        self.register_async_cleanup(move || async move {
+            let _ = wal.close().await;
+        });
     }
 
     async fn run_async_cleanups(&self) {

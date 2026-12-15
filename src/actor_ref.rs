@@ -18,9 +18,54 @@ use actor_core::{
 
 use crate::runtime::tokio_timeout;
 
-/// Future returned by [`ActorRef::tell`], resolving with end-to-end bounded backpressure.
+#[cfg(feature = "cluster")]
+pub(crate) trait RemoteActorTarget<M>: Send + Sync {
+    fn is_closed(&self) -> bool;
+    fn tell(&self, msg: M) -> Pin<Box<dyn Future<Output = Result<(), SendError<M>>> + Send + '_>>;
+    fn tell_traced(
+        &self,
+        msg: M,
+        trace: Option<TraceContext>,
+    ) -> Pin<Box<dyn Future<Output = Result<(), SendError<M>>> + Send + '_>>;
+    fn try_tell(&self, msg: M) -> Result<(), TrySendError<M>>;
+    fn passivate(&self) -> Result<(), SendError<()>>;
+    fn watch_with(&self, callback: SharedWatchCallback) -> WatcherId;
+    fn unwatch(&self, id: WatcherId) -> bool;
+}
+
+enum ActorRefInner<M> {
+    Local(SharedMailboxTx<M>),
+    #[cfg(feature = "cluster")]
+    Remote {
+        id: ActorId,
+        target: Arc<dyn RemoteActorTarget<M>>,
+    },
+}
+
+impl<M> Clone for ActorRefInner<M> {
+    #[inline]
+    fn clone(&self) -> Self {
+        match self {
+            Self::Local(tx) => Self::Local(tx.clone()),
+            #[cfg(feature = "cluster")]
+            Self::Remote { id, target } => Self::Remote {
+                id: *id,
+                target: Arc::clone(target),
+            },
+        }
+    }
+}
+
+/// Future returned by [`ActorRef::tell`], resolving with end-to-end bounded backpressure
+/// across local Tokio shards or remote cluster nodes.
 pub struct ActorSendFuture<'a, M> {
-    inner: SharedSendFuture<'a, M>,
+    inner: ActorSendFutureInner<'a, M>,
+}
+
+enum ActorSendFutureInner<'a, M> {
+    Local(SharedSendFuture<'a, M>),
+    #[cfg(feature = "cluster")]
+    Remote(Pin<Box<dyn Future<Output = Result<(), SendError<M>>> + Send + 'a>>),
 }
 
 impl<M> fmt::Debug for ActorSendFuture<'_, M> {
@@ -33,23 +78,28 @@ impl<M> Future for ActorSendFuture<'_, M> {
     type Output = Result<(), SendError<M>>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        Pin::new(&mut self.get_mut().inner).poll(cx)
+        let this = self.get_mut();
+        match &mut this.inner {
+            ActorSendFutureInner::Local(fut) => Pin::new(fut).poll(cx),
+            #[cfg(feature = "cluster")]
+            ActorSendFutureInner::Remote(fut) => fut.as_mut().poll(cx),
+        }
     }
 }
 
-/// Strongly-typed, cross-shard actor reference (`Send + Sync + Clone`).
+/// Strongly-typed, location-aware actor reference (`Send + Sync + Clone`).
 ///
-/// Backed by [`SharedMailboxTx<M>`] with true per-actor bounded backpressure
-/// across Tokio `LocalSet` shards or external threads.
+/// Works across Tokio `LocalSet` shards (and across cluster nodes when the `cluster`
+/// feature is enabled) with true per-actor bounded backpressure.
 pub struct ActorRef<M> {
-    tx: SharedMailboxTx<M>,
+    inner: ActorRefInner<M>,
 }
 
 impl<M> Clone for ActorRef<M> {
     #[inline]
     fn clone(&self) -> Self {
         Self {
-            tx: self.tx.clone(),
+            inner: self.inner.clone(),
         }
     }
 }
@@ -81,47 +131,87 @@ impl<M> ActorRef<M> {
     /// Wraps a [`SharedMailboxTx<M>`] as a typed [`ActorRef<M>`].
     #[inline]
     pub const fn new(tx: SharedMailboxTx<M>) -> Self {
-        Self { tx }
+        Self {
+            inner: ActorRefInner::Local(tx),
+        }
+    }
+
+    #[cfg(feature = "cluster")]
+    #[inline]
+    pub(crate) fn from_remote(id: ActorId, target: Arc<dyn RemoteActorTarget<M>>) -> Self {
+        Self {
+            inner: ActorRefInner::Remote { id, target },
+        }
     }
 
     /// Returns the persistent logical [`ActorId`] of the target actor.
     #[inline]
     pub const fn id(&self) -> ActorId {
-        self.tx.actor_id()
+        match &self.inner {
+            ActorRefInner::Local(tx) => tx.actor_id(),
+            #[cfg(feature = "cluster")]
+            ActorRefInner::Remote { id, .. } => *id,
+        }
     }
 
     /// Returns `true` if the target actor's mailbox is closed or draining.
     #[inline]
     pub fn is_closed(&self) -> bool {
-        self.tx.is_closed()
+        match &self.inner {
+            ActorRefInner::Local(tx) => tx.is_closed(),
+            #[cfg(feature = "cluster")]
+            ActorRefInner::Remote { target, .. } => target.is_closed(),
+        }
     }
 
     /// Returns a snapshot of the target mailbox's depth and lifetime counters.
+    ///
+    /// Returns zeroed metrics for remote actors whose mailboxes reside on another node.
     #[inline]
     pub fn metrics(&self) -> MailboxMetrics {
-        self.tx.metrics()
+        match &self.inner {
+            ActorRefInner::Local(tx) => tx.metrics(),
+            #[cfg(feature = "cluster")]
+            ActorRefInner::Remote { .. } => MailboxMetrics::default(),
+        }
     }
 
     /// Asynchronously sends `msg` to the target actor with end-to-end bounded backpressure.
     #[inline]
     pub fn tell(&self, msg: M) -> ActorSendFuture<'_, M> {
-        ActorSendFuture {
-            inner: self.tx.send(msg),
+        match &self.inner {
+            ActorRefInner::Local(tx) => ActorSendFuture {
+                inner: ActorSendFutureInner::Local(tx.send(msg)),
+            },
+            #[cfg(feature = "cluster")]
+            ActorRefInner::Remote { target, .. } => ActorSendFuture {
+                inner: ActorSendFutureInner::Remote(target.tell(msg)),
+            },
         }
     }
 
     /// Asynchronously sends `msg` to the target actor carrying an explicit W3C [`TraceContext`].
     #[inline]
     pub fn tell_traced(&self, msg: M, trace: Option<TraceContext>) -> ActorSendFuture<'_, M> {
-        ActorSendFuture {
-            inner: self.tx.send_traced(msg, trace),
+        match &self.inner {
+            ActorRefInner::Local(tx) => ActorSendFuture {
+                inner: ActorSendFutureInner::Local(tx.send_traced(msg, trace)),
+            },
+            #[cfg(feature = "cluster")]
+            ActorRefInner::Remote { target, .. } => ActorSendFuture {
+                inner: ActorSendFutureInner::Remote(target.tell_traced(msg, trace)),
+            },
         }
     }
 
     /// Non-blockingly attempts to enqueue `msg`, applying the mailbox's configured overflow policy.
     #[inline]
     pub fn try_tell(&self, msg: M) -> Result<(), TrySendError<M>> {
-        self.tx.try_send(msg)
+        match &self.inner {
+            ActorRefInner::Local(tx) => tx.try_send(msg),
+            #[cfg(feature = "cluster")]
+            ActorRefInner::Remote { target, .. } => target.try_tell(msg),
+        }
     }
 
     /// Non-blockingly attempts to enqueue `msg` carrying an explicit W3C [`TraceContext`].
@@ -131,7 +221,14 @@ impl<M> ActorRef<M> {
         msg: M,
         trace: Option<TraceContext>,
     ) -> Result<(), TrySendError<M>> {
-        self.tx.try_send_traced(msg, trace)
+        match &self.inner {
+            ActorRefInner::Local(tx) => tx.try_send_traced(msg, trace),
+            #[cfg(feature = "cluster")]
+            ActorRefInner::Remote { target, .. } => {
+                let _guard = actor_core::enter_trace_context(trace);
+                target.try_tell(msg)
+            }
+        }
     }
 
     /// Sends a typed request carrying an explicit W3C [`TraceContext`] and awaits its reply.
@@ -147,10 +244,15 @@ impl<M> ActorRef<M> {
         rx.await
     }
 
-    /// Queues an out-of-band Erlang `sys:get_status` probe onto the actor's priority control lane.
+    /// Queues an out-of-band Erlang `sys:get_status` probe onto a local actor's
+    /// priority control lane (returns `false` for closed or remote actors).
     #[inline]
     pub fn request_sys_status(&self, reply: ReplyTo<ActorSysStatus>) -> bool {
-        self.tx.request_sys_status(reply)
+        match &self.inner {
+            ActorRefInner::Local(tx) => tx.request_sys_status(reply),
+            #[cfg(feature = "cluster")]
+            ActorRefInner::Remote { .. } => false,
+        }
     }
 
     /// Queries this actor's live [`ActorSysStatus`] over its priority control lane,
@@ -225,9 +327,13 @@ impl<M> ActorRef<M> {
     /// Requests entity passivation: drains already-queued user messages then stops as passivated.
     #[inline]
     pub fn passivate(&self) -> Result<(), SendError<()>> {
-        self.tx
-            .send_system(SystemSignal::Passivate)
-            .map_err(|_| SendError::Closed(()))
+        match &self.inner {
+            ActorRefInner::Local(tx) => tx
+                .send_system(SystemSignal::Passivate)
+                .map_err(|_| SendError::Closed(())),
+            #[cfg(feature = "cluster")]
+            ActorRefInner::Remote { target, .. } => target.passivate(),
+        }
     }
 
     /// Sends a high-priority [`SystemSignal::Kill`] (immediate termination, bypasses restart).
@@ -240,20 +346,33 @@ impl<M> ActorRef<M> {
     /// Enqueues a raw [`SystemSignal`] onto the actor's priority control lane.
     #[inline]
     pub fn send_system(&self, signal: SystemSignal) -> Result<(), SystemSignal> {
-        self.tx.send_system(signal)
+        match &self.inner {
+            ActorRefInner::Local(tx) => tx.send_system(signal),
+            #[cfg(feature = "cluster")]
+            ActorRefInner::Remote { .. } => Err(signal),
+        }
     }
 
-    /// Registers a cross-core watcher callback invoked once when this actor terminates
-    /// (or immediately if the actor has already terminated).
+    /// Registers a cross-core (or remote-cluster) watcher callback invoked once when
+    /// this actor terminates (or immediately if the actor has already terminated or
+    /// its hosting node is quarantined).
     #[inline]
     pub fn watch_with(&self, callback: SharedWatchCallback) -> WatcherId {
-        self.tx.watch(callback)
+        match &self.inner {
+            ActorRefInner::Local(tx) => tx.watch(callback),
+            #[cfg(feature = "cluster")]
+            ActorRefInner::Remote { target, .. } => target.watch_with(callback),
+        }
     }
 
     /// Cancels a previously registered watcher subscription.
     #[inline]
     pub fn unwatch(&self, id: WatcherId) -> bool {
-        self.tx.unwatch(id)
+        match &self.inner {
+            ActorRefInner::Local(tx) => tx.unwatch(id),
+            #[cfg(feature = "cluster")]
+            ActorRefInner::Remote { target, .. } => target.unwatch(id),
+        }
     }
 }
 

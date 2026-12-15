@@ -23,10 +23,13 @@
 pub mod actor_ref;
 pub mod blocking;
 pub mod context;
+pub mod persistence;
 pub mod persistent_term;
 pub mod pool;
 pub mod pubsub;
 pub mod receptionist;
+#[cfg(feature = "cluster")]
+pub mod remote;
 pub mod runtime;
 pub mod sharded;
 pub mod sharding;
@@ -36,6 +39,8 @@ pub mod supervisor;
 mod sync_loom;
 pub mod system;
 pub mod testkit;
+#[cfg(feature = "tls")]
+pub mod tls;
 
 pub use actor_core as core;
 
@@ -45,6 +50,10 @@ pub use crate::{
     context::{
         TokioContextExt, TokioFnContextExt, TokioFsmContextExt, TokioPersistContextExt,
         TokioStateContextExt,
+    },
+    persistence::{
+        LocalWalBundle, SyncPolicy, TokioOffsetStore, TokioReminderStore, TokioSnapshotStore,
+        TokioWal, TypedSnapshotStore, TypedWalJournal, WalConfig, WalMetrics, WalRecoveryStats,
     },
     persistent_term::{LocalTermReader, PersistentTerm, SharedHeirGuard, SharedHeirSlot},
     pool::{PoolConfig, PoolRouter},
@@ -67,6 +76,24 @@ pub use crate::stream::{
 };
 #[cfg(feature = "stream")]
 pub use actor_core::SharedCancelHandle;
+
+#[cfg(feature = "cluster")]
+pub use crate::remote::{
+    AsyncFrameRead, AsyncFrameWrite, BootstrapConfig, ClusterConfig, ClusterError,
+    ClusterGroupRouter, ClusterMetrics, ClusterNode, ClusterObserverHandle, ClusterPublisher,
+    ClusterSingleton, ClusterSingletonConfig, ClusterTransport, ClusteredShardRegion,
+    DEFAULT_SEED_DISCOVERY_INTERVAL, DnsSeedDiscovery, FixedTabletPartitioner, FrameReader,
+    GossipRingTopologyProvider, LocalWalTabletTransfer, MAX_CRDT_KEYS_PER_NODE,
+    MAX_DISCOVERED_SEEDS, NoopTabletStateTransfer, RaftClusterConfig, RaftTopologyProvider,
+    RemoteIoError, RemoteLinkHandle, RemoteShardTransport, SbrPolicy, SeedDiscovery,
+    ShutdownSignal, StaticSeedDiscovery, StaticTopologyProvider, TabletExportFuture,
+    TabletImportFuture, TabletStateTransfer, TcpKeepalive, singleton_tablet_id,
+};
+
+#[cfg(feature = "tls")]
+pub use crate::tls::{DEFAULT_CLUSTER_ALPN, TlsConfigError, TlsTransportConfig};
+#[cfg(all(feature = "tls", not(loom)))]
+pub use crate::tls::{TokioTlsReadHalf, TokioTlsStream, TokioTlsWriteHalf};
 
 pub use actor_core::{
     Actor, ActorConfig, ActorContext, ActorId, ActorIdGenerator, ActorMailboxEntry, ActorRuntime,
@@ -190,28 +217,30 @@ pub mod prelude {
         InMemoryOffsetStore, InMemoryReminderStore, InMemoryStateStore, Incarnation, JournalError,
         LWWMap, LWWRegister, LinkHandle, Listing, LocalActorSystem, LocalEventBus,
         LocalGroupRouter, LocalPersistentTerm, LocalReceptionist, LocalRecipient, LocalRef,
-        LocalReplyTo, LocalShardRegion, LocalTermReader, LocalTestProbe, MailboxConfig,
-        MailboxMetrics, MessagePriority, NodeId, NoopSnapshotStore, ORSet, OverflowPolicy,
-        PNCounter, PanicPolicy, Partitioner, PersistActorError, PersistContext, PersistEffect,
-        PersistenceConfig, PersistenceId, PersistentActor, PersistentActorAdapter, PersistentTerm,
-        PoolConfig, PoolRouter, ProbeError, ProducerEvent, ProjectionConfig, ProjectionError,
-        ProjectionHandler, ProjectionOffset, ProjectionOffsetStore, ProjectionRunner, PubSubError,
-        RawBytesCodec, Receptionist, ReceptionistError, Recipient, RecoveryMode,
-        RegionObserverSnapshot, RegionTarget, ReliableConsumerState, ReliableDeliveryError,
-        ReliableProducerConfig, ReliableProducerState, ReminderRecord, ReminderScheduler,
-        ReminderStore, ReminderTick, ReplyTo, RestartPolicy, RouterError, RoutingStrategy,
-        SendError, ServiceKey, ShardEndpoint, ShardError, ShardId, ShardObserverSnapshot,
-        ShardRegion, ShardServices, ShardedObserverHandle, ShardedSystem, ShardedSystemBuilder,
-        SharedHeirGuard, SharedHeirSlot, Signal, SnapshotRecord, SnapshotStore, SpanId,
-        StateContext, StateEffect, StateMachineActor, StateStore, StateStoreError,
-        StdPanicBoundary, StoredState, SubscriptionId, SupervisionStrategy, SupervisorActor,
-        SupervisorBuilder, SupervisorConfig, SupervisorError, SupervisorHandle, SupervisorMsg,
-        SystemMetrics, SystemObserverSnapshot, SystemSignal, TaggedEventEnvelope,
-        TaggedEventStream, TaskGate, TestProbe, TimedActorTarget, TimedRegionTarget, TimerHandle,
-        TokioContextExt, TokioFnContextExt, TokioFsmContextExt, TokioLocalRuntime,
-        TokioPersistContextExt, TokioStateContextExt, TokioSupervisorExt, TokioSupervisorHandleExt,
-        Topic, TraceContext, TraceError, TraceFlags, TraceId, TraceScopeGuard, TreeStrategy,
-        TrySendError, current_trace_context, enter_trace_context, run_blocking_catch,
+        LocalReplyTo, LocalShardRegion, LocalTermReader, LocalTestProbe, LocalWalBundle,
+        MailboxConfig, MailboxMetrics, MessagePriority, NodeId, NoopSnapshotStore, ORSet,
+        OverflowPolicy, PNCounter, PanicPolicy, Partitioner, PersistActorError, PersistContext,
+        PersistEffect, PersistenceConfig, PersistenceId, PersistentActor, PersistentActorAdapter,
+        PersistentTerm, PoolConfig, PoolRouter, ProbeError, ProducerEvent, ProjectionConfig,
+        ProjectionError, ProjectionHandler, ProjectionOffset, ProjectionOffsetStore,
+        ProjectionRunner, PubSubError, RawBytesCodec, Receptionist, ReceptionistError, Recipient,
+        RecoveryMode, RegionObserverSnapshot, RegionTarget, ReliableConsumerState,
+        ReliableDeliveryError, ReliableProducerConfig, ReliableProducerState, ReminderRecord,
+        ReminderScheduler, ReminderStore, ReminderTick, ReplyTo, RestartPolicy, RouterError,
+        RoutingStrategy, SendError, ServiceKey, ShardEndpoint, ShardError, ShardId,
+        ShardObserverSnapshot, ShardRegion, ShardServices, ShardedObserverHandle, ShardedSystem,
+        ShardedSystemBuilder, SharedHeirGuard, SharedHeirSlot, Signal, SnapshotRecord,
+        SnapshotStore, SpanId, StateContext, StateEffect, StateMachineActor, StateStore,
+        StateStoreError, StdPanicBoundary, StoredState, SubscriptionId, SupervisionStrategy,
+        SupervisorActor, SupervisorBuilder, SupervisorConfig, SupervisorError, SupervisorHandle,
+        SupervisorMsg, SyncPolicy, SystemMetrics, SystemObserverSnapshot, SystemSignal,
+        TaggedEventEnvelope, TaggedEventStream, TaskGate, TestProbe, TimedActorTarget,
+        TimedRegionTarget, TimerHandle, TokioContextExt, TokioFnContextExt, TokioFsmContextExt,
+        TokioLocalRuntime, TokioOffsetStore, TokioPersistContextExt, TokioReminderStore,
+        TokioSnapshotStore, TokioStateContextExt, TokioSupervisorExt, TokioSupervisorHandleExt,
+        TokioWal, Topic, TraceContext, TraceError, TraceFlags, TraceId, TraceScopeGuard,
+        TreeStrategy, TrySendError, TypedSnapshotStore, TypedWalJournal, WalConfig, WalMetrics,
+        WalRecoveryStats, current_trace_context, enter_trace_context, run_blocking_catch,
         spawn_shard_endpoint, with_trace_context,
     };
 
@@ -244,4 +273,29 @@ pub mod prelude {
 
     #[cfg(feature = "macros")]
     pub use crate::actor_protocol;
+
+    #[cfg(feature = "cluster")]
+    pub use crate::{
+        AskRemoteCodec, BootstrapConfig, ClusterConfig, ClusterError, ClusterEvent,
+        ClusterGroupRouter, ClusterMetrics, ClusterNode, ClusterObserverHandle,
+        ClusterObserverSnapshot, ClusterPublisher, ClusterSingleton, ClusterSingletonConfig,
+        ClusterTransport, ClusteredShardRegion, CorrelationId, DnsSeedDiscovery, DowningPolicy,
+        EnvelopeRemoteCodec, FixedTabletPartitioner, GossipRingTopology,
+        GossipRingTopologyProvider, I64Codec, LocalWalTabletTransfer, MemberRecord, MemberStatus,
+        NodeEpoch, NodeSlotInfo, NoopTabletStateTransfer, PhiAccrualConfig, PlainRemoteCodec,
+        RaftClusterConfig, RaftConfig, RaftObserverSnapshot, RaftRole, RaftSnapshotData,
+        RaftTopologyProvider, RegionId, RemoteAsk, RemoteCodec, RemoteDecodeContext,
+        RemoteEncodeContext, RemoteLinkHandle, RemoteMessage, RemoteShardTransport, RouteEpoch,
+        SbrPolicy, SeedDiscovery, StaticSeedDiscovery, StaticTopologyProvider, StringCodec,
+        SwimConfig, TabletId, TabletMigration, TabletOwner, TabletSnapshotTransfer,
+        TabletStateBatch, TabletStateTransfer, TabletTable, TabletWalEntityTransfer,
+        TabletWalEventTransfer, TcpKeepalive, TopologyCommand, TopologyProvider, U32Codec,
+        U64Codec, UnitCodec, decode_reply, decode_tablet_state_batch, encode_reply,
+        encode_tablet_state_batch, pack_tablet_state_batches, singleton_tablet_id,
+    };
+
+    #[cfg(feature = "tls")]
+    pub use crate::{DEFAULT_CLUSTER_ALPN, TlsConfigError, TlsTransportConfig};
+    #[cfg(all(feature = "tls", not(loom)))]
+    pub use crate::{TokioTlsReadHalf, TokioTlsStream, TokioTlsWriteHalf};
 }

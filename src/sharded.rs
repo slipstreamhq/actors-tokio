@@ -7,22 +7,25 @@
 
 use core::{fmt, future::Future, hash::Hash, pin::Pin, time::Duration};
 use std::{
+    path::PathBuf,
     rc::Rc,
     sync::{Arc, mpsc},
     thread::JoinHandle,
 };
 
 use actor_core::{
-    Actor, ActorConfig, ActorId, ActorSysStatus, AskError, AsyncFnActor, DurableStateActor,
+    Actor, ActorConfig, ActorId, ActorSysStatus, AskError, AsyncFnActor, Codec, DurableStateActor,
     DurableStateAdapter, DurableStateConfig, EntityConfig, FnActor, FnContext, HashPartitioner,
-    LocalId, MAX_OBSERVER_TOP_ENTRIES, MailboxConfig, MailboxItem, MailboxReceiver, NodeId,
-    PanicPolicy, Partitioner, ReplyTo, ShardId, ShardObserverSnapshot, SharedMailboxTx, StateStore,
-    SystemObserverSnapshot, shared_mailbox,
+    JournalError, LocalId, MAX_OBSERVER_TOP_ENTRIES, MailboxConfig, MailboxItem, MailboxReceiver,
+    NodeId, PanicPolicy, Partitioner, PersistenceConfig, PersistentActor, PersistentActorAdapter,
+    ReplyTo, ShardId, ShardObserverSnapshot, SharedMailboxTx, StateStore, SystemObserverSnapshot,
+    shared_mailbox,
 };
 
 use crate::{
     actor_ref::ActorRef,
     blocking::BlockingFnActor,
+    persistence::{LocalWalBundle, WalConfig},
     persistent_term::PersistentTerm,
     pool::{PoolConfig, PoolRouter},
     pubsub::EventBus,
@@ -52,6 +55,7 @@ pub struct ShardedSystemBuilder {
     name: String,
     node: NodeId,
     panic_policy: PanicPolicy,
+    local_wal: Option<(PathBuf, WalConfig)>,
 }
 
 impl fmt::Debug for ShardedSystemBuilder {
@@ -61,6 +65,7 @@ impl fmt::Debug for ShardedSystemBuilder {
             .field("name", &self.name)
             .field("node", &self.node)
             .field("panic_policy", &self.panic_policy)
+            .field("has_local_wal", &self.local_wal.is_some())
             .finish()
     }
 }
@@ -87,12 +92,26 @@ impl ShardedSystemBuilder {
         self
     }
 
+    /// Configures a system-wide per-shard local persistence directory (`TokioWal` and
+    /// `TokioSnapshotStore` under `base_dir/shard-{id}`).
+    ///
+    /// Once configured, [`ShardedSystem::spawn_persistent`] and
+    /// [`ShardedSystem::start_persistent_region`] transparently open, reuse, flush, and
+    /// close per-shard WALs while actors can still look up `ctx.service::<TokioWal>()` or
+    /// `ctx.service::<LocalWalBundle>()` directly.
+    #[must_use]
+    pub fn with_local_wal(mut self, base_dir: impl Into<PathBuf>, wal_config: WalConfig) -> Self {
+        self.local_wal = Some((base_dir.into(), wal_config));
+        self
+    }
+
     /// Starts `num_shards` dedicated OS threads, each running a `current_thread`
     /// Tokio runtime + `LocalSet` hosting a [`LocalActorSystem`].
     pub fn start(self) -> std::io::Result<ShardedSystem> {
         let num_shards = self.num_shards;
         let node = self.node;
         let panic_policy = self.panic_policy;
+        let local_wal = self.local_wal;
         let name_prefix = self.name;
 
         let (ready_tx, ready_rx) =
@@ -216,6 +235,7 @@ impl ShardedSystemBuilder {
         Ok(ShardedSystem {
             node,
             panic_policy,
+            local_wal,
             shards,
             receptionist: Receptionist::new(),
             event_bus: EventBus::new(),
@@ -380,6 +400,7 @@ async fn collect_system_observer_snapshot(
 pub struct ShardedSystem {
     node: NodeId,
     panic_policy: PanicPolicy,
+    local_wal: Option<(PathBuf, WalConfig)>,
     shards: Vec<SharedMailboxTx<ShardControlCmd>>,
     receptionist: Receptionist,
     event_bus: EventBus,
@@ -391,6 +412,7 @@ impl fmt::Debug for ShardedSystem {
         f.debug_struct("ShardedSystem")
             .field("node", &self.node)
             .field("num_shards", &self.shards.len())
+            .field("has_local_wal", &self.local_wal.is_some())
             .field("running", &self.handles.is_some())
             .finish()
     }
@@ -410,7 +432,21 @@ impl ShardedSystem {
             name: String::from("actor-shard"),
             node: NodeId::LOCAL,
             panic_policy: PanicPolicy::Isolate,
+            local_wal: None,
         }
+    }
+
+    /// Returns the configured per-shard local WAL directory and [`WalConfig`], if enabled via
+    /// [`ShardedSystemBuilder::with_local_wal`].
+    #[inline]
+    pub fn local_wal_config(&self) -> Option<(&PathBuf, WalConfig)> {
+        self.local_wal.as_ref().map(|(dir, cfg)| (dir, *cfg))
+    }
+
+    #[allow(dead_code)]
+    #[inline]
+    pub(crate) const fn panic_policy(&self) -> PanicPolicy {
+        self.panic_policy
     }
 
     /// Returns the number of Tokio `LocalSet` shards in this system.
@@ -452,7 +488,7 @@ impl ShardedSystem {
         }
     }
 
-    #[cfg(feature = "stream")]
+    #[allow(dead_code)]
     pub(crate) async fn exec_on_shard_async(
         &self,
         shard: ShardId,
@@ -807,6 +843,138 @@ impl ShardedSystem {
                 })
                 .await?;
             endpoints.push(endpoint);
+        }
+
+        let transport = DirectShardTransport::from_endpoints(endpoints);
+        Ok(ShardRegion::new(transport, partitioner))
+    }
+
+    /// Spawns a single [`PersistentActor`] on `shard`, transparently backed by the system's
+    /// configured [`ShardedSystemBuilder::with_local_wal`] (or a previously registered
+    /// [`LocalWalBundle`] shard service).
+    pub async fn spawn_persistent<P, C, F>(
+        &self,
+        shard: ShardId,
+        actor_config: ActorConfig,
+        persistence_config: PersistenceConfig,
+        codec: C,
+        factory: F,
+    ) -> Result<ActorRef<P::Command>, Result<JournalError, AskError>>
+    where
+        P: PersistentActor,
+        P::Command: Send,
+        C: Codec<P::Event> + Codec<P::State> + Clone + Send + 'static,
+        F: FnMut() -> P + Send + 'static,
+    {
+        let wal_cfg = self.local_wal.clone();
+        match self
+            .exec_async_on_shard(shard, move |system| async move {
+                if let Some((dir, cfg)) = wal_cfg {
+                    let _ = system.ensure_local_wal(&dir, cfg).await?;
+                }
+                system.spawn_persistent_wal(actor_config, persistence_config, codec, factory)
+            })
+            .await
+        {
+            Ok(Ok(addr)) => Ok(addr),
+            Ok(Err(err)) => Err(Ok(err)),
+            Err(ask_err) => Err(Err(ask_err)),
+        }
+    }
+
+    /// Starts a multi-shard persistent [`ShardRegion`] backed transparently by the system's
+    /// configured [`ShardedSystemBuilder::with_local_wal`] (or a previously registered
+    /// [`LocalWalBundle`] shard service).
+    pub async fn start_persistent_region<Id, P, C, F>(
+        &self,
+        entity_config: EntityConfig,
+        persistence_config: PersistenceConfig,
+        codec: C,
+        factory: F,
+    ) -> Result<
+        ShardRegion<Id, P::Command, DirectShardTransport<Id, P::Command>, HashPartitioner>,
+        Result<JournalError, AskError>,
+    >
+    where
+        Id: Ord + Hash + Clone + Send + Sync + 'static,
+        P: PersistentActor,
+        P::Command: Send,
+        C: Codec<P::Event> + Codec<P::State> + Clone + Send + Sync + 'static,
+        F: Fn(&Id) -> P + Send + Sync + 'static,
+    {
+        self.start_persistent_region_with_partitioner(
+            entity_config,
+            persistence_config,
+            HashPartitioner,
+            codec,
+            factory,
+        )
+        .await
+    }
+
+    /// Starts a multi-shard persistent [`ShardRegion`] with a custom [`Partitioner`] backed
+    /// by the system's configured [`ShardedSystemBuilder::with_local_wal`] (or a previously
+    /// registered [`LocalWalBundle`] shard service).
+    pub async fn start_persistent_region_with_partitioner<Id, P, C, Part, F>(
+        &self,
+        entity_config: EntityConfig,
+        persistence_config: PersistenceConfig,
+        partitioner: Part,
+        codec: C,
+        factory: F,
+    ) -> Result<
+        ShardRegion<Id, P::Command, DirectShardTransport<Id, P::Command>, Part>,
+        Result<JournalError, AskError>,
+    >
+    where
+        Id: Ord + Clone + Send + Sync + 'static,
+        P: PersistentActor,
+        P::Command: Send,
+        C: Codec<P::Event> + Codec<P::State> + Clone + Send + Sync + 'static,
+        Part: Partitioner<Id>,
+        F: Fn(&Id) -> P + Send + Sync + 'static,
+    {
+        let wal_cfg = self.local_wal.clone();
+        let codec = Arc::new(codec);
+        let factory = Arc::new(factory);
+        let panic_policy = self.panic_policy;
+        let mut endpoints: Vec<ShardEndpoint<Id, P::Command>> =
+            Vec::with_capacity(self.shards.len());
+
+        for shard_idx in 0..self.shards.len() {
+            let shard_id = ShardId(shard_idx as u16);
+            let wal_cfg = wal_cfg.clone();
+            let codec = Arc::clone(&codec);
+            let factory = Arc::clone(&factory);
+            let res = self
+                .exec_async_on_shard(shard_id, move |sys| async move {
+                    let bundle = if let Some((dir, cfg)) = wal_cfg {
+                        sys.ensure_local_wal(&dir, cfg).await?
+                    } else if let Some(bundle) = sys.service::<LocalWalBundle>() {
+                        (*bundle).clone()
+                    } else {
+                        return Err(JournalError::Io(String::from(
+                            "no persistence backend configured: call ShardedSystem::builder(...).with_local_wal(dir, wal_config) first",
+                        )));
+                    };
+                    let ep = spawn_shard_endpoint(&sys, entity_config, panic_policy, move |id| {
+                        let journal = bundle.typed_journal::<P::Event, C>((*codec).clone());
+                        let snaps = bundle.typed_snapshots::<P::State, C>((*codec).clone());
+                        PersistentActorAdapter::new(
+                            factory(id),
+                            journal,
+                            snaps,
+                            persistence_config,
+                        )
+                    });
+                    Ok(ep)
+                })
+                .await;
+            match res {
+                Ok(Ok(ep)) => endpoints.push(ep),
+                Ok(Err(err)) => return Err(Ok(err)),
+                Err(ask_err) => return Err(Err(ask_err)),
+            }
         }
 
         let transport = DirectShardTransport::from_endpoints(endpoints);

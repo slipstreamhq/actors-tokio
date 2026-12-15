@@ -1338,3 +1338,352 @@ mod macro_tests {
         sys.shutdown().await;
     }
 }
+
+// ============================================================================
+// 8. Per-shard TokioWal, TokioSnapshotStore, TokioOffsetStore, TokioReminderStore,
+//    torn-tail recovery, segment rotation/pruning, and ShardedSystem::start_persistent_region
+// ============================================================================
+
+struct TempTestDir(std::path::PathBuf);
+
+impl TempTestDir {
+    fn new(label: &str) -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let path = std::env::temp_dir().join(format!("actors_tokio_test_{label}_{pid}_{n}"));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).expect("create temp test dir");
+        Self(path)
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for TempTestDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct WalTestEvent(i64);
+
+#[derive(Clone, Copy)]
+struct WalI64Codec;
+
+impl Codec<WalTestEvent> for WalI64Codec {
+    fn encode(&self, value: &WalTestEvent, out: &mut Vec<u8>) -> Result<(), CodecError> {
+        out.extend_from_slice(&value.0.to_le_bytes());
+        Ok(())
+    }
+
+    fn decode(&self, bytes: &[u8]) -> Result<WalTestEvent, CodecError> {
+        let arr: [u8; 8] = bytes
+            .try_into()
+            .map_err(|_| CodecError::new("expected 8 bytes"))?;
+        Ok(WalTestEvent(i64::from_le_bytes(arr)))
+    }
+}
+
+impl Codec<i64> for WalI64Codec {
+    fn encode(&self, value: &i64, out: &mut Vec<u8>) -> Result<(), CodecError> {
+        out.extend_from_slice(&value.to_le_bytes());
+        Ok(())
+    }
+
+    fn decode(&self, bytes: &[u8]) -> Result<i64, CodecError> {
+        let arr: [u8; 8] = bytes
+            .try_into()
+            .map_err(|_| CodecError::new("expected 8 bytes"))?;
+        Ok(i64::from_le_bytes(arr))
+    }
+}
+
+enum PersistentWalletCmd {
+    Credit(i64, ReplyTo<i64>),
+    Balance(ReplyTo<i64>),
+}
+
+struct PersistentWalletActor {
+    id: PersistenceId,
+}
+
+impl PersistentActor for PersistentWalletActor {
+    type Command = PersistentWalletCmd;
+    type Event = WalTestEvent;
+    type State = i64;
+    type Error = Infallible;
+
+    fn persistence_id(&self) -> PersistenceId {
+        self.id.clone()
+    }
+
+    fn initial_state(&self) -> i64 {
+        0
+    }
+
+    fn apply_event(&self, state: &mut i64, event: &WalTestEvent) {
+        *state += event.0;
+    }
+
+    fn handle_command(
+        &mut self,
+        state: &i64,
+        cmd: PersistentWalletCmd,
+        _ctx: &mut PersistContext<'_, Self>,
+    ) -> PersistEffect<Self> {
+        match cmd {
+            PersistentWalletCmd::Credit(delta, reply) => {
+                PersistEffect::persist(WalTestEvent(delta)).then(move |updated| {
+                    let _ = reply.send(*updated);
+                })
+            }
+            PersistentWalletCmd::Balance(reply) => {
+                let _ = reply.send(*state);
+                PersistEffect::none()
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn tokio_wal_rotation_pruning_torn_tail_offsets_reminders_and_persistent_region() {
+    use std::io::Write;
+
+    let tmp = TempTestDir::new("wal_full");
+
+    // 1. Direct TokioWal + rotation + pruning + torn-tail recovery + snapshots + offsets + reminders
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let wal_dir = tmp.path().join("direct-wal");
+            let cfg = WalConfig::default()
+                .with_segment_size_bytes(256)
+                .with_sync_policy(SyncPolicy::EveryBatch);
+
+            let wal = TokioWal::open(&wal_dir, cfg).await.unwrap();
+            let pid = PersistenceId::new("acct-1");
+            let journal = wal.typed::<WalTestEvent, _>(WalI64Codec);
+
+            // Append across multiple rotated segments with tags
+            let mut seq = 0u64;
+            for i in 1i64..=12 {
+                seq = journal
+                    .append_tagged_events(
+                        &pid,
+                        seq,
+                        &[WalTestEvent(i * 10)],
+                        &[vec!["deposits".to_string()]],
+                    )
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(seq, 12);
+            assert!(wal.metrics().rotations >= 1);
+
+            // Tagged stream query
+            let tagged = journal
+                .load_events_by_tag("deposits", None, 100)
+                .await
+                .unwrap();
+            assert_eq!(tagged.len(), 12);
+            assert_eq!(tagged[11].event, WalTestEvent(120));
+
+            // Delete older events and prune obsolete segments
+            journal.delete_events_to(&pid, 6).await.unwrap();
+            let pruned = wal.prune_segments().await.unwrap();
+            assert!(pruned >= 1);
+            wal.close().await.unwrap();
+
+            // Append corrupt torn-tail bytes to the active WAL segment to simulate crash mid-write
+            let mut seg_paths: Vec<std::path::PathBuf> = std::fs::read_dir(&wal_dir)
+                .unwrap()
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|p| {
+                    p.file_name()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|n| n.starts_with("wal-") && n.ends_with(".log"))
+                })
+                .collect();
+            seg_paths.sort();
+            let active_seg = seg_paths.last().unwrap();
+            {
+                let mut f = std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(active_seg)
+                    .unwrap();
+                f.write_all(&[0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02]).unwrap();
+                f.sync_data().unwrap();
+            }
+
+            // Reopen and verify torn tail truncated while surviving records load cleanly
+            let wal2 = TokioWal::open(&wal_dir, cfg).await.unwrap();
+            assert_eq!(wal2.recovery_stats().truncated_tail_bytes, 6);
+            let journal2 = wal2.typed::<WalTestEvent, _>(WalI64Codec);
+            let remaining = journal2.load_events(&pid, 1).await.unwrap();
+            assert_eq!(remaining.len(), 6);
+            assert_eq!(remaining[0].seq_nr, 7);
+            assert_eq!(remaining[5].seq_nr, 12);
+            wal2.close().await.unwrap();
+
+            // Atomic snapshots
+            let snap_dir = tmp.path().join("snaps");
+            let snaps = TokioSnapshotStore::open(&snap_dir).await.unwrap();
+            let typed_snaps = snaps.typed::<i64, _>(WalI64Codec);
+            typed_snaps.save_snapshot(&pid, 12, &780i64).await.unwrap();
+            let loaded_snap = typed_snaps.load_latest(&pid).await.unwrap().unwrap();
+            assert_eq!(loaded_snap.seq_nr, 12);
+            assert_eq!(loaded_snap.state, 780);
+
+            // Atomic projection offsets
+            let off_dir = tmp.path().join("offsets");
+            let offsets = TokioOffsetStore::open(&off_dir).await.unwrap();
+            assert_eq!(offsets.load_offset("proj-a").await.unwrap(), None);
+            let target_off = ProjectionOffset::new(3, 4096);
+            offsets.save_offset("proj-a", target_off).await.unwrap();
+            let offsets2 = TokioOffsetStore::open(&off_dir).await.unwrap();
+            assert_eq!(
+                offsets2.load_offset("proj-a").await.unwrap(),
+                Some(target_off)
+            );
+
+            // Durable reminders
+            let rem_dir = tmp.path().join("reminders");
+            let reminders = TokioReminderStore::open(&rem_dir).await.unwrap();
+            let rec = ReminderRecord {
+                entity_key: b"order-7".to_vec(),
+                name: "expire".into(),
+                due_at_ms: 10_000,
+                period_ms: None,
+                payload: vec![1, 2, 3],
+            };
+            reminders.upsert(rec.clone()).await.unwrap();
+            let reminders2 = TokioReminderStore::open(&rem_dir).await.unwrap();
+            let loaded_rems = reminders2.load_all().await.unwrap();
+            assert_eq!(loaded_rems, vec![rec]);
+            assert!(reminders2.remove(b"order-7", "expire").await.unwrap());
+            assert!(reminders2.load_all().await.unwrap().is_empty());
+        })
+        .await;
+
+    // 2. ShardedSystemBuilder::with_local_wal + start_persistent_region + cold restart recovery
+    let region_dir = tmp.path().join("sharded-wal");
+    {
+        let sys = ShardedSystem::builder(2)
+            .with_local_wal(&region_dir, WalConfig::default())
+            .start()
+            .unwrap();
+
+        let region = sys
+            .start_persistent_region(
+                EntityConfig::default(),
+                PersistenceConfig::default().with_snapshot_every(Some(2)),
+                WalI64Codec,
+                |id: &u64| PersistentWalletActor {
+                    id: PersistenceId::new(format!("wallet-{id}")),
+                },
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            region
+                .ask(10u64, |r| PersistentWalletCmd::Credit(100, r))
+                .await
+                .unwrap(),
+            100
+        );
+        assert_eq!(
+            region
+                .ask(10u64, |r| PersistentWalletCmd::Credit(55, r))
+                .await
+                .unwrap(),
+            155
+        );
+        assert_eq!(
+            region
+                .ask(11u64, |r| PersistentWalletCmd::Credit(300, r))
+                .await
+                .unwrap(),
+            300
+        );
+
+        // Also test single persistent actor via ShardedSystem::spawn_persistent
+        let single = sys
+            .spawn_persistent(
+                ShardId(0),
+                ActorConfig::default(),
+                PersistenceConfig::default(),
+                WalI64Codec,
+                || PersistentWalletActor {
+                    id: PersistenceId::new("singleton-vault"),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            single
+                .ask(|r| PersistentWalletCmd::Credit(999, r))
+                .await
+                .unwrap(),
+            999
+        );
+
+        sys.shutdown().await;
+    }
+
+    // Cold restart on the exact same directory: verify full recovery from snapshot + WAL
+    {
+        let sys = ShardedSystem::builder(2)
+            .with_local_wal(&region_dir, WalConfig::default())
+            .start()
+            .unwrap();
+
+        let region = sys
+            .start_persistent_region(
+                EntityConfig::default(),
+                PersistenceConfig::default().with_snapshot_every(Some(2)),
+                WalI64Codec,
+                |id: &u64| PersistentWalletActor {
+                    id: PersistenceId::new(format!("wallet-{id}")),
+                },
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            region
+                .ask(10u64, PersistentWalletCmd::Balance)
+                .await
+                .unwrap(),
+            155
+        );
+        assert_eq!(
+            region
+                .ask(11u64, PersistentWalletCmd::Balance)
+                .await
+                .unwrap(),
+            300
+        );
+
+        let single = sys
+            .spawn_persistent(
+                ShardId(0),
+                ActorConfig::default(),
+                PersistenceConfig::default(),
+                WalI64Codec,
+                || PersistentWalletActor {
+                    id: PersistenceId::new("singleton-vault"),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(single.ask(PersistentWalletCmd::Balance).await.unwrap(), 999);
+
+        sys.shutdown().await;
+    }
+}

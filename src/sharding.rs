@@ -25,6 +25,10 @@ use crate::{
     system::LocalActorSystem,
 };
 
+#[cfg(feature = "cluster")]
+pub(crate) type EntityWatchReply<M> =
+    ReplyFuture<Result<(ActorRef<M>, actor_core::WatcherId), ExitReason>>;
+
 /// Pluggable shard-to-shard routing transport for [`ShardRegion`].
 ///
 /// Ships [`DirectShardTransport`] for in-process cross-core routing with zero
@@ -91,6 +95,12 @@ enum ShardCommand<Id, M> {
     },
     Passivate {
         id: Id,
+    },
+    #[cfg(feature = "cluster")]
+    Watch {
+        id: Id,
+        callback: actor_core::SharedWatchCallback,
+        reply: ReplyTo<Result<(ActorRef<M>, actor_core::WatcherId), ExitReason>>,
     },
     EntityCount {
         reply: ReplyTo<usize>,
@@ -537,6 +547,51 @@ where
             ShardCommand::Passivate { id } => {
                 passivate_entity_local(&self.host, &id);
             }
+            #[cfg(feature = "cluster")]
+            ShardCommand::Watch {
+                id,
+                callback,
+                reply,
+            } => {
+                let (res, victims) = {
+                    let mut state = self.host.borrow_mut();
+                    if state.closing {
+                        (Err(ExitReason::Normal), Vec::new())
+                    } else {
+                        match state.entities.get(&id) {
+                            Some(EntitySlot::Active { addr, .. }) => {
+                                let addr = addr.clone();
+                                state.touch_active(&id);
+                                (Ok(addr), Vec::new())
+                            }
+                            Some(EntitySlot::Passivating { .. }) => {
+                                (Err(ExitReason::Passivated), Vec::new())
+                            }
+                            None => {
+                                let (addr, victims) = spawn_shared_entity_locked(
+                                    &self.host,
+                                    &mut state,
+                                    id,
+                                    VecDeque::new(),
+                                );
+                                (Ok(addr), victims)
+                            }
+                        }
+                    }
+                };
+                for victim in victims {
+                    let _ = victim.passivate();
+                }
+                match res {
+                    Ok(addr) => {
+                        let wid = addr.watch_with(callback);
+                        let _ = reply.send(Ok((addr, wid)));
+                    }
+                    Err(reason) => {
+                        let _ = reply.send(Err(reason));
+                    }
+                }
+            }
             ShardCommand::EntityCount { reply } => {
                 let count = self.host.borrow().entities.len();
                 let _ = reply.send(count);
@@ -824,6 +879,38 @@ impl<Id, M> DirectShardTransport<Id, M> {
         let coords: Vec<_> = endpoints.into_iter().map(|e| e.coord).collect();
         Self {
             shards: Arc::from(coords),
+        }
+    }
+
+    #[cfg(feature = "cluster")]
+    pub(crate) fn single_endpoint(endpoint: ShardEndpoint<Id, M>) -> Self {
+        Self {
+            shards: Arc::from([endpoint.coord]),
+        }
+    }
+
+    #[cfg(feature = "cluster")]
+    pub(crate) fn try_watch_entity(
+        &self,
+        shard: ShardId,
+        entity_id: Id,
+        callback: actor_core::SharedWatchCallback,
+    ) -> Result<EntityWatchReply<M>, ExitReason>
+    where
+        Id: Send + 'static,
+        M: Send + 'static,
+    {
+        let Some(coord) = self.shard_coord(shard) else {
+            return Err(ExitReason::Normal);
+        };
+        let (reply, rx) = ReplyTo::channel();
+        match coord.try_tell(ShardCommand::Watch {
+            id: entity_id,
+            callback,
+            reply,
+        }) {
+            Ok(()) => Ok(rx),
+            Err(_) => Err(ExitReason::Normal),
         }
     }
 
