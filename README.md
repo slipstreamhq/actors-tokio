@@ -1,0 +1,97 @@
+# actors-tokio
+
+Strongly-typed, thread-per-core (`!Send` friendly) actor framework for Tokio `LocalSet` and `LocalRuntime`, powered by [actor-core](https://github.com/slipstreamhq/actor-core).
+
+`actors-tokio` brings the same formally-verified actor engine used by [glommio-actors](https://github.com/glommio/glommio-actors) onto Tokio across Linux, macOS, and Windows with `#![forbid(unsafe_code)]`.
+
+## What It Provides
+
+- **Single-shard (`LocalActorSystem`) on `tokio::task::LocalSet`:** Run `!Send` actors with zero-atomic `LocalMailbox` handles, `ShardServices` (e.g. a shard-local `pg-client-tokio::Pool`), OTP supervision trees (`OneForOne`, `OneForAll`, `RestForOne`, dynamic children), `gen_statem` FSMs, event-sourced `PersistentActor`s, `DurableStateActor`s, closure actors (`FnActor`, `AsyncFnActor`), and deadline-bounded `TaskGate` shutdown.
+- **Multi-shard (`ShardedSystem`) thread-per-core pool:** Dedicated OS threads each running a `tokio::runtime::Builder::new_current_thread()` + `LocalSet`, connected via `actor-core`'s Loom-verified `SharedMailbox` (`ActorRef<M>` / `Recipient<M>`) with true per-actor bounded backpressure.
+- **Per-entity sharding (`ShardRegion<Id, M>`):** Deterministic key partitioning, lazy entity activation, race-free idle and bounded-LRU passivation, and direct `entity_ref` resolution without shard head-of-line blocking.
+- **Discovery, PubSub, pools, and state handover:** Cross-shard `Receptionist`, `GroupRouter` (`RoundRobin`, `Broadcast`, `ConsistentHash`), `EventBus`, dynamically resizable `PoolRouter`, zero-atomic `PersistentTerm` / `LocalTermReader`, `SharedHeirSlot`, `BlockingFnActor` / `pipe_blocking` (over `tokio::task::spawn_blocking`), and `TestProbe<M>`.
+- **Opt-in pull-backpressured streaming (`stream` feature):** `LocalActorSystem` and `ShardedSystem` pipelines (`Producer -> Processor / MapAsync / EventTimeWindow -> BatchSink`), fused `StreamSource` DSL (`TokioSourceExt`), `SharedSourceQueue`, and `SharedKillSwitch`.
+
+## Quick Example
+
+```rust
+use std::{convert::Infallible, time::Duration};
+use actors_tokio::prelude::*;
+
+enum WalletMsg {
+    Credit { amount: i64, reply: ReplyTo<i64> },
+    GetBalance { reply: ReplyTo<i64> },
+}
+
+struct WalletActor {
+    balance: i64,
+}
+
+impl Actor for WalletActor {
+    type Msg = WalletMsg;
+    type Error = Infallible;
+
+    async fn handle(
+        &mut self,
+        msg: WalletMsg,
+        _ctx: &mut ActorContext<Self>,
+    ) -> Result<(), Infallible> {
+        match msg {
+            WalletMsg::Credit { amount, reply } => {
+                self.balance += amount;
+                let _ = reply.send(self.balance);
+            }
+            WalletMsg::GetBalance { reply } => {
+                let _ = reply.send(self.balance);
+            }
+        }
+        Ok(())
+    }
+}
+
+#[tokio::main]
+async fn main() {
+    let system = ShardedSystem::builder(4)
+        .name("wallet-shard")
+        .start()
+        .unwrap();
+
+    let wallets = system
+        .start_region(
+            EntityConfig::default()
+                .with_mailbox(MailboxConfig::bounded(64))
+                .with_idle_passivation(Some(Duration::from_secs(60))),
+            |_user_id: &u64| WalletActor { balance: 0 },
+        )
+        .await
+        .unwrap();
+
+    let balance = wallets
+        .ask(42u64, |reply| WalletMsg::Credit { amount: 100, reply })
+        .await
+        .unwrap();
+    assert_eq!(balance, 100);
+
+    system.shutdown().await;
+}
+```
+
+## Features
+
+- `stream`: pull-backpressured streaming stages, fused DSL, event-time windows, `SharedSourceQueue`, `SharedKillSwitch`.
+- `postcard`: `#![no_std]` `PostcardCodec`.
+- `serde-json`: `JsonCodec`.
+- `tracing`: structured `tracing` diagnostics for dead letters and lifecycle events.
+
+## Verification
+
+```bash
+cargo test --all-features
+RUSTFLAGS="--cfg loom" cargo test --all-features --test loom_production --release
+cargo clippy --all-targets --all-features -- -D warnings
+RUSTDOCFLAGS="-D warnings" cargo doc --all-features --no-deps
+```
+
+## License
+
+Dual-licensed under [Apache-2.0](LICENSE-APACHE) or [MIT](LICENSE-MIT).
