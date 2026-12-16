@@ -21,10 +21,10 @@ use actors_tokio::{
     ReadinessState, ReplyTo, SendError, ShardedSystem, TRACEPARENT_HEADER, TraceContext,
     TrySendError, current_trace_context, extract_or_new_trace_context,
     http::{
-        axum::{Router, body::Body, routing::get},
+        axum::{Router, body::Body, extract::State, routing::get},
         http_types::{HeaderMap, HeaderValue, Method, Request, StatusCode, header},
     },
-    observability_router,
+    observability_router, observer_route,
 };
 use http_body_util::BodyExt;
 use serde::{Deserialize, Serialize};
@@ -849,6 +849,211 @@ async fn trace_context_survives_multi_thread_work_stealing_and_drop_cleanup() {
     assert!(!readiness.is_draining());
     drop(server);
     assert!(readiness.is_draining());
+
+    system.shutdown().await;
+}
+
+#[tokio::test]
+async fn embeds_cleanly_into_existing_stateful_axum_app_without_route_collisions() {
+    #[derive(Clone)]
+    struct AppState {
+        service_name: &'static str,
+        obs: ActorObservabilityConfig,
+        wallets: actors_tokio::ShardRegion<u64, WalletMsg>,
+    }
+
+    let system = ShardedSystem::builder(2)
+        .name("existing-app")
+        .start()
+        .unwrap();
+    let wallets = system
+        .start_region(EntityConfig::default(), |_id: &u64| WalletActor {
+            balance: 50,
+        })
+        .await
+        .unwrap();
+    let obs = ActorObservabilityConfig::new().with_sharded_observer(system.observer_handle());
+
+    let state = AppState {
+        service_name: "legacy-billing",
+        obs: obs.clone(),
+        wallets: wallets.clone(),
+    };
+
+    // Case 1: Existing stateful app ALREADY owns /healthz, /readyz, and /metrics;
+    // it embeds check_readiness(), render_actor_metrics(), observer_route() at a
+    // custom path, and calls ActorRouterExt methods BEFORE `.with_state(state)`.
+    let existing_app: Router = Router::<AppState>::new()
+        .route(
+            "/healthz",
+            get(|State(st): State<AppState>| async move {
+                format!("legacy-ok:{}\n", st.service_name)
+            }),
+        )
+        .route(
+            "/readyz",
+            get(|State(st): State<AppState>| async move {
+                match st.obs.check_readiness() {
+                    Ok(()) => (StatusCode::OK, String::from("legacy-ready\n")),
+                    Err(reason) => (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        format!("legacy-unready:{reason}\n"),
+                    ),
+                }
+            }),
+        )
+        .route(
+            "/metrics",
+            get(|State(st): State<AppState>| async move {
+                let mut out = String::from("legacy_app_up 1\n");
+                out.push_str(&st.obs.render_actor_metrics().await);
+                (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, PROMETHEUS_CONTENT_TYPE)],
+                    out,
+                )
+            }),
+        )
+        .route(
+            "/legacy/balance/{id}",
+            get(
+                |State(st): State<AppState>,
+                 actors_tokio::http::axum::extract::Path(id): actors_tokio::http::axum::extract::Path<u64>| async move {
+                    let resp = st
+                        .wallets
+                        .ask_timeout(id, Duration::from_secs(2), |reply| WalletMsg::Get { reply })
+                        .await?;
+                    Ok::<_, ActorHttpError>(actors_tokio::http::axum::Json(resp))
+                },
+            ),
+        )
+        .route("/internal/actors/observer", observer_route(obs.clone()))
+        .region_post_json(
+            "/actors/wallets/{id}/credit",
+            "id",
+            wallets.clone(),
+            Duration::from_secs(2),
+            |s| s.parse::<u64>().map_err(|e| e.to_string()),
+            |req: CreditReq, reply| WalletMsg::Credit {
+                amount: req.amount,
+                reply,
+            },
+        )
+        .with_actor_tracing()
+        .with_state(state.clone());
+
+    // Existing /healthz stays untouched.
+    let resp = existing_app
+        .clone()
+        .oneshot(Request::get("/healthz").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(body_text(resp).await, "legacy-ok:legacy-billing\n");
+
+    // Existing /readyz embeds check_readiness() and flips on drain.
+    let resp = existing_app
+        .clone()
+        .oneshot(Request::get("/readyz").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(body_text(resp).await, "legacy-ready\n");
+
+    obs.readiness().set_draining();
+    let resp = existing_app
+        .clone()
+        .oneshot(Request::get("/readyz").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body_text(resp).await, "legacy-unready:draining\n");
+    obs.readiness().set_ready();
+
+    // Credit via region_post_json mounted BEFORE .with_state(), then read from legacy State handler.
+    let incoming = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+    let resp = existing_app
+        .clone()
+        .oneshot(
+            Request::post("/actors/wallets/7/credit")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(TRACEPARENT_HEADER, incoming)
+                .body(Body::from(r#"{"amount":25}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let credited: WalletResp = serde_json::from_str(&body_text(resp).await).unwrap();
+    assert_eq!(credited.balance, 75);
+
+    let resp = existing_app
+        .clone()
+        .oneshot(
+            Request::get("/legacy/balance/7")
+                .header(TRACEPARENT_HEADER, incoming)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let fetched: WalletResp = serde_json::from_str(&body_text(resp).await).unwrap();
+    assert_eq!(fetched.balance, 75);
+    assert!(
+        fetched
+            .traceparent
+            .as_deref()
+            .is_some_and(|t| t.contains("4bf92f3577b34da6a3ce929d0e0e4736"))
+    );
+
+    // Existing /metrics combines legacy metrics + actor metrics.
+    let resp = existing_app
+        .clone()
+        .oneshot(Request::get("/metrics").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let metrics_body = body_text(resp).await;
+    assert!(metrics_body.contains("legacy_app_up 1"));
+    assert!(metrics_body.contains("actors_tokio_active_entities"));
+
+    // Cherry-picked observer_route works at a custom path.
+    let resp = existing_app
+        .oneshot(
+            Request::get("/internal/actors/observer?format=json")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let obs_json: serde_json::Value = serde_json::from_str(&body_text(resp).await).unwrap();
+    assert!(obs_json["active_entities"].as_u64().unwrap_or(0) >= 1);
+
+    // Case 2: Calling with_actor_observability directly on Router<AppState> BEFORE .with_state().
+    let full_stateful_app: Router = Router::<AppState>::new()
+        .route(
+            "/whoami",
+            get(|State(st): State<AppState>| async move { st.service_name }),
+        )
+        .with_actor_observability(obs)
+        .with_state(state);
+
+    let resp = full_stateful_app
+        .clone()
+        .oneshot(Request::get("/whoami").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(body_text(resp).await, "legacy-billing");
+
+    let resp = full_stateful_app
+        .oneshot(Request::get("/readyz").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(body_text(resp).await, "ready\n");
 
     system.shutdown().await;
 }

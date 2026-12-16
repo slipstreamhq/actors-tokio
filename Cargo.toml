@@ -10,7 +10,7 @@ name         = "actors-tokio"
 readme       = "README.md"
 repository   = "https://github.com/slipstreamhq/actors-tokio"
 rust-version = "1.92"
-version      = "0.4.0"
+version      = "0.4.1"
 
 [features]
 default    = []

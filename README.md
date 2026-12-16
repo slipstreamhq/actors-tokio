@@ -82,7 +82,7 @@ async fn main() {
 ## Features
 
 - `cluster`: multi-node Tokio TCP clustering (`ClusterNode`, `ClusteredShardRegion`, SWIM + Phi-accrual, symmetric Raft + `BootstrapConfig`, `ClusterSingleton`, `LocalWalTabletTransfer`, AP CRDTs, direct remote actors, cluster `Receptionist` and `EventBus`).
-- `http`: thin Axum / Hyper HTTP ingress and observability (`ActorTraceLayer`, `ExtractedTrace`, `/healthz`, `/readyz`, `/metrics`, `/observer`, `ActorRouterExt`, `ActorHttpError`, `ActorHttpServer`).
+- `http`: thin Axum / Hyper HTTP ingress and observability composable into any `Router<S>` before or after `.with_state(...)` (`ActorTraceLayer`, `ExtractedTrace`, `observability_router`, standalone `healthz_route`/`readyz_route`/`metrics_route`/`observer_route`, `ActorObservabilityConfig::{check_readiness, render_actor_metrics, render_prometheus}`, `ActorRouterExt`, `ActorHttpError`, `ActorHttpServer`).
 - `tls`: enables `cluster` plus TLS 1.3 / mTLS peer transport over `rustls` and `tokio-rustls` (`TlsTransportConfig`, `TokioTlsStream`, ALPN, slowloris `handshake_timeout`, and Shard 0 to Shard K handoff).
 - `macros`: enables `#[actor_protocol]` to generate message enums, `Actor` dispatch, typed handle/region client traits, and optional `RemoteCodec` implementations.
 - `stream`: pull-backpressured streaming stages, fused DSL, event-time windows, `SharedSourceQueue`, `SharedKillSwitch`.

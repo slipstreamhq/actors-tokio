@@ -103,8 +103,8 @@ pub use crate::http::{
     ActorRouterExt, ActorTraceLayer, ActorTraceService, ExtraMetricsFn, ExtractedTrace,
     IngressMetrics, IngressMetricsLayer, IngressMetricsService, IntoHttpError,
     PROMETHEUS_CONTENT_TYPE, ReadinessCheckFn, ReadinessState, TRACEPARENT_HEADER,
-    extract_or_new_trace_context, fresh_trace_context, inject_traceparent_header,
-    observability_router,
+    extract_or_new_trace_context, fresh_trace_context, healthz_route, inject_traceparent_header,
+    metrics_route, observability_router, observer_route, readyz_route,
 };
 
 pub use actor_core::{
@@ -317,7 +317,8 @@ pub mod prelude {
         ActorRouterExt, ActorTraceLayer, ActorTraceService, ExtraMetricsFn, ExtractedTrace,
         IngressMetrics, IngressMetricsLayer, IngressMetricsService, IntoHttpError,
         PROMETHEUS_CONTENT_TYPE, ReadinessCheckFn, ReadinessState, TRACEPARENT_HEADER,
-        extract_or_new_trace_context, fresh_trace_context, inject_traceparent_header,
-        observability_router,
+        extract_or_new_trace_context, fresh_trace_context, healthz_route,
+        inject_traceparent_header, metrics_route, observability_router, observer_route,
+        readyz_route,
     };
 }

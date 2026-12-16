@@ -786,7 +786,12 @@ impl ActorObservabilityConfig {
         Arc::clone(&self.readiness)
     }
 
-    fn evaluate_readiness(&self) -> Result<(), String> {
+    /// Evaluates draining state, optional Raft leader quorum, minimum reachable cluster
+    /// nodes, and any custom readiness predicate.
+    ///
+    /// Useful when plugging actor/cluster readiness into an existing application's own
+    /// `/readyz` handler without mounting [`observability_router`].
+    pub fn check_readiness(&self) -> Result<(), String> {
         if self.readiness.is_draining() {
             return Err(String::from("draining"));
         }
@@ -812,6 +817,20 @@ impl ActorObservabilityConfig {
             check()?;
         }
         Ok(())
+    }
+
+    /// Renders actor, cluster, and `extra_metrics` Prometheus gauges/counters (bounded by
+    /// `observer_timeout`) so an existing application's `/metrics` handler can append them
+    /// directly onto its own Prometheus scrape output.
+    pub async fn render_actor_metrics(&self) -> String {
+        render_actor_metrics(self).await
+    }
+
+    /// Renders full Prometheus text exposition (`IngressMetrics` plus
+    /// [`Self::render_actor_metrics`]).
+    pub async fn render_prometheus(&self) -> String {
+        let extra = render_actor_metrics(self).await;
+        self.metrics.render_prometheus(Some(&extra))
     }
 }
 
@@ -932,157 +951,187 @@ async fn render_actor_metrics(cfg: &ActorObservabilityConfig) -> String {
     out
 }
 
-/// Builds a standalone Axum [`Router`] exposing `GET /healthz`, `GET /readyz`,
-/// `GET /metrics`, and `GET /observer` from `config`.
+/// Builds a `GET` [`MethodRouter`] for a Kubernetes liveness probe (`200 OK`, `"ok\n"`).
 ///
-/// Can be merged into any existing Axum application via `app.merge(observability_router(cfg))`,
-/// or installed alongside [`IngressMetricsLayer`] and [`ActorTraceLayer`] via
-/// [`ActorRouterExt::with_actor_observability`].
-pub fn observability_router(config: ActorObservabilityConfig) -> Router {
-    let ready_cfg = config.clone();
-    let metrics_cfg = config.clone();
-    let observer_cfg = config;
-
-    Router::new()
-        .route("/healthz", get(|| async { (StatusCode::OK, "ok\n") }))
-        .route(
-            "/readyz",
-            get(move || {
-                let cfg = ready_cfg.clone();
-                async move {
-                    match cfg.evaluate_readiness() {
-                        Ok(()) => (StatusCode::OK, String::from("ready\n")),
-                        Err(reason) => (StatusCode::SERVICE_UNAVAILABLE, format!("{reason}\n")),
-                    }
-                }
-            }),
-        )
-        .route(
-            "/metrics",
-            get(move || {
-                let cfg = metrics_cfg.clone();
-                async move {
-                    let extra = render_actor_metrics(&cfg).await;
-                    let body = cfg.metrics.render_prometheus(Some(&extra));
-                    (
-                        StatusCode::OK,
-                        [(header::CONTENT_TYPE, PROMETHEUS_CONTENT_TYPE)],
-                        body,
-                    )
-                }
-            }),
-        )
-        .route(
-            "/observer",
-            get(
-                move |headers: HeaderMap, Query(query): Query<ObserverQuery>| {
-                    let cfg = observer_cfg.clone();
-                    async move {
-                        let wants_json = query.format.as_deref() == Some("json")
-                            || headers
-                                .get(header::ACCEPT)
-                                .and_then(|v| v.to_str().ok())
-                                .is_some_and(|v| v.contains("application/json"));
-                        let top = query
-                            .top
-                            .unwrap_or(cfg.observer_top_entries)
-                            .clamp(1, MAX_OBSERVER_TOP_ENTRIES);
-                        let timeout = cfg.observer_timeout;
-
-                        #[cfg(feature = "cluster")]
-                        if let Some(ref cluster) = cfg.cluster_observer {
-                            let snap =
-                                match tokio::time::timeout(timeout, cluster.observer_snapshot(top))
-                                    .await
-                                {
-                                    Ok(Ok(snap)) => snap,
-                                    Ok(Err(err)) => return err.into_http_error().into_response(),
-                                    Err(_) => {
-                                        return ActorHttpError::gateway_timeout(format!(
-                                            "observer snapshot timed out after {timeout:?}"
-                                        ))
-                                        .into_response();
-                                    }
-                                };
-                            if wants_json {
-                                let report = snap.to_string();
-                                return (
-                                    StatusCode::OK,
-                                    Json(ClusterObserverJson {
-                                        node_id: snap.node_id.as_u32(),
-                                        cluster_id: snap.cluster_id,
-                                        active_actors: snap.local_system.total_active_actors,
-                                        active_entities: snap.local_system.total_active_entities,
-                                        queued_messages: snap.local_system.total_queued_messages,
-                                        dead_letters: snap.local_system.total_dead_letters,
-                                        members: snap.members.len(),
-                                        quarantined_nodes: snap.quarantined_nodes.len(),
-                                        topology_epoch: snap.topology_epoch.as_u64(),
-                                        crdt_keys: snap.crdt_keys,
-                                        report,
-                                    }),
-                                )
-                                    .into_response();
-                            }
-                            return (
-                                StatusCode::OK,
-                                [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
-                                snap.to_string(),
-                            )
-                                .into_response();
-                        }
-
-                        if let Some(ref sys) = cfg.sharded_observer {
-                            let snap =
-                                match tokio::time::timeout(timeout, sys.observer_snapshot(top))
-                                    .await
-                                {
-                                    Ok(Ok(snap)) => snap,
-                                    Ok(Err(err)) => return err.into_http_error().into_response(),
-                                    Err(_) => {
-                                        return ActorHttpError::gateway_timeout(format!(
-                                            "observer snapshot timed out after {timeout:?}"
-                                        ))
-                                        .into_response();
-                                    }
-                                };
-                            if wants_json {
-                                let report = snap.to_string();
-                                return (
-                                    StatusCode::OK,
-                                    Json(SystemObserverJson {
-                                        node_id: snap.node.as_u32(),
-                                        shards: snap.shards.len(),
-                                        active_actors: snap.total_active_actors,
-                                        active_entities: snap.total_active_entities,
-                                        queued_messages: snap.total_queued_messages,
-                                        dead_letters: snap.total_dead_letters,
-                                        report,
-                                    }),
-                                )
-                                    .into_response();
-                            }
-                            return (
-                                StatusCode::OK,
-                                [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
-                                snap.to_string(),
-                            )
-                                .into_response();
-                        }
-
-                        ActorHttpError::not_found(
-                            "no observer handle attached to ActorObservabilityConfig",
-                        )
-                        .into_response()
-                    }
-                },
-            ),
-        )
+/// Works on any stateful [`Router<S>`] so existing Axum applications can mount it at any path.
+pub fn healthz_route<S>() -> MethodRouter<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    get(|| async { (StatusCode::OK, "ok\n") })
 }
 
-fn method_router_for<H, T>(method: Method, handler: H) -> MethodRouter<()>
+/// Builds a `GET` [`MethodRouter`] evaluating [`ActorObservabilityConfig::check_readiness`]
+/// (`200 OK` `"ready\n"` or `503 Service Unavailable`).
+///
+/// Works on any stateful [`Router<S>`] so existing Axum applications can mount it at any path.
+pub fn readyz_route<S>(config: ActorObservabilityConfig) -> MethodRouter<S>
 where
-    H: axum::handler::Handler<T, ()>,
+    S: Clone + Send + Sync + 'static,
+{
+    get(move || {
+        let cfg = config.clone();
+        async move {
+            match cfg.check_readiness() {
+                Ok(()) => (StatusCode::OK, String::from("ready\n")),
+                Err(reason) => (StatusCode::SERVICE_UNAVAILABLE, format!("{reason}\n")),
+            }
+        }
+    })
+}
+
+/// Builds a `GET` [`MethodRouter`] serving Prometheus text exposition
+/// ([`ActorObservabilityConfig::render_prometheus`]).
+///
+/// Works on any stateful [`Router<S>`] so existing Axum applications can mount it at any path.
+pub fn metrics_route<S>(config: ActorObservabilityConfig) -> MethodRouter<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    get(move || {
+        let cfg = config.clone();
+        async move {
+            let body = cfg.render_prometheus().await;
+            (
+                StatusCode::OK,
+                [(header::CONTENT_TYPE, PROMETHEUS_CONTENT_TYPE)],
+                body,
+            )
+        }
+    })
+}
+
+/// Builds a `GET` [`MethodRouter`] serving plain-text or JSON Erlang `:observer` snapshots
+/// (`?format=json` / `Accept: application/json`, `?top=N` clamped to `MAX_OBSERVER_TOP_ENTRIES`).
+///
+/// Works on any stateful [`Router<S>`] so existing Axum applications can cherry-pick just
+/// the observer endpoint at any path (for example `.route("/internal/observer", observer_route(cfg))`)
+/// without colliding with their own `/healthz`, `/readyz`, or `/metrics` routes.
+pub fn observer_route<S>(config: ActorObservabilityConfig) -> MethodRouter<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    get(
+        move |headers: HeaderMap, Query(query): Query<ObserverQuery>| {
+            let cfg = config.clone();
+            async move {
+                let wants_json = query.format.as_deref() == Some("json")
+                    || headers
+                        .get(header::ACCEPT)
+                        .and_then(|v| v.to_str().ok())
+                        .is_some_and(|v| v.contains("application/json"));
+                let top = query
+                    .top
+                    .unwrap_or(cfg.observer_top_entries)
+                    .clamp(1, MAX_OBSERVER_TOP_ENTRIES);
+                let timeout = cfg.observer_timeout;
+
+                #[cfg(feature = "cluster")]
+                if let Some(ref cluster) = cfg.cluster_observer {
+                    let snap =
+                        match tokio::time::timeout(timeout, cluster.observer_snapshot(top)).await {
+                            Ok(Ok(snap)) => snap,
+                            Ok(Err(err)) => return err.into_http_error().into_response(),
+                            Err(_) => {
+                                return ActorHttpError::gateway_timeout(format!(
+                                    "observer snapshot timed out after {timeout:?}"
+                                ))
+                                .into_response();
+                            }
+                        };
+                    if wants_json {
+                        let report = snap.to_string();
+                        return (
+                            StatusCode::OK,
+                            Json(ClusterObserverJson {
+                                node_id: snap.node_id.as_u32(),
+                                cluster_id: snap.cluster_id,
+                                active_actors: snap.local_system.total_active_actors,
+                                active_entities: snap.local_system.total_active_entities,
+                                queued_messages: snap.local_system.total_queued_messages,
+                                dead_letters: snap.local_system.total_dead_letters,
+                                members: snap.members.len(),
+                                quarantined_nodes: snap.quarantined_nodes.len(),
+                                topology_epoch: snap.topology_epoch.as_u64(),
+                                crdt_keys: snap.crdt_keys,
+                                report,
+                            }),
+                        )
+                            .into_response();
+                    }
+                    return (
+                        StatusCode::OK,
+                        [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+                        snap.to_string(),
+                    )
+                        .into_response();
+                }
+
+                if let Some(ref sys) = cfg.sharded_observer {
+                    let snap = match tokio::time::timeout(timeout, sys.observer_snapshot(top)).await
+                    {
+                        Ok(Ok(snap)) => snap,
+                        Ok(Err(err)) => return err.into_http_error().into_response(),
+                        Err(_) => {
+                            return ActorHttpError::gateway_timeout(format!(
+                                "observer snapshot timed out after {timeout:?}"
+                            ))
+                            .into_response();
+                        }
+                    };
+                    if wants_json {
+                        let report = snap.to_string();
+                        return (
+                            StatusCode::OK,
+                            Json(SystemObserverJson {
+                                node_id: snap.node.as_u32(),
+                                shards: snap.shards.len(),
+                                active_actors: snap.total_active_actors,
+                                active_entities: snap.total_active_entities,
+                                queued_messages: snap.total_queued_messages,
+                                dead_letters: snap.total_dead_letters,
+                                report,
+                            }),
+                        )
+                            .into_response();
+                    }
+                    return (
+                        StatusCode::OK,
+                        [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+                        snap.to_string(),
+                    )
+                        .into_response();
+                }
+
+                ActorHttpError::not_found("no observer handle attached to ActorObservabilityConfig")
+                    .into_response()
+            }
+        },
+    )
+}
+
+/// Builds a standalone Axum [`Router<S>`] exposing `GET /healthz`, `GET /readyz`,
+/// `GET /metrics`, and `GET /observer` from `config`.
+///
+/// Works on any stateful [`Router<S>`] before or after `.with_state(...)` via
+/// `app.merge(observability_router(cfg))` or `app.nest("/internal", observability_router(cfg))`,
+/// or installed alongside [`IngressMetricsLayer`] and [`ActorTraceLayer`] via
+/// [`ActorRouterExt::with_actor_observability`].
+pub fn observability_router<S>(config: ActorObservabilityConfig) -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    Router::new()
+        .route("/healthz", healthz_route())
+        .route("/readyz", readyz_route(config.clone()))
+        .route("/metrics", metrics_route(config.clone()))
+        .route("/observer", observer_route(config))
+}
+
+fn method_router_for<S, H, T>(method: Method, handler: H) -> MethodRouter<S>
+where
+    S: Clone + Send + Sync + 'static,
+    H: axum::handler::Handler<T, S>,
     T: 'static,
 {
     if let Ok(filter) = MethodFilter::try_from(method) {
@@ -1179,7 +1228,10 @@ pub trait ActorRouterExt: Sized {
         MakeMsg: Fn(Req, ReplyTo<Resp>) -> M + Send + Sync + 'static;
 }
 
-impl ActorRouterExt for Router {
+impl<S> ActorRouterExt for Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
     fn with_actor_tracing(self) -> Self {
         self.layer(ActorTraceLayer)
     }
