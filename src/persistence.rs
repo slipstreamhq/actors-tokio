@@ -20,7 +20,7 @@ use core::{
 use std::{
     collections::{BTreeMap, VecDeque},
     fs::{File, OpenOptions},
-    io::{self, ErrorKind, Read, Seek, SeekFrom, Write},
+    io::{self, ErrorKind, Write},
     path::{Path, PathBuf},
     rc::Rc,
     sync::{Arc, Mutex},
@@ -177,8 +177,8 @@ struct EntityWalIndex {
 }
 
 struct WalIndex {
-    entities: BTreeMap<PersistenceId, EntityWalIndex>,
-    segment_max_seq: BTreeMap<u64, BTreeMap<PersistenceId, u64>>,
+    entities: BTreeMap<String, EntityWalIndex>,
+    segment_max_seq: BTreeMap<u64, BTreeMap<String, u64>>,
     tag_index: BTreeMap<String, Vec<TaggedWalLoc>>,
 }
 
@@ -191,16 +191,22 @@ impl WalIndex {
         }
     }
 
+    #[inline]
     fn last_seq_nr(&self, id: &PersistenceId) -> u64 {
-        self.entities.get(id).map_or(0, |e| e.last_seq_nr)
+        self.entities.get(id.as_str()).map_or(0, |e| e.last_seq_nr)
     }
 
+    #[inline]
     fn deleted_to(&self, id: &PersistenceId) -> u64 {
-        self.entities.get(id).map_or(0, |e| e.deleted_to)
+        self.entities.get(id.as_str()).map_or(0, |e| e.deleted_to)
     }
 
-    fn record_frame(&mut self, id: PersistenceId, loc: WalFrameLoc) {
-        let ent = self.entities.entry(id.clone()).or_default();
+    fn record_frame_str(&mut self, id: &str, loc: WalFrameLoc) {
+        let ent = if let Some(ent) = self.entities.get_mut(id) {
+            ent
+        } else {
+            self.entities.entry(String::from(id)).or_default()
+        };
         if loc.seq_nr > ent.last_seq_nr {
             ent.last_seq_nr = loc.seq_nr;
         }
@@ -211,14 +217,13 @@ impl WalIndex {
             ent.records.push(loc);
         }
 
-        let seg_entry = self
-            .segment_max_seq
-            .entry(loc.segment_id)
-            .or_default()
-            .entry(id)
-            .or_insert(0);
-        if loc.seq_nr > *seg_entry {
-            *seg_entry = loc.seq_nr;
+        let seg_map = self.segment_max_seq.entry(loc.segment_id).or_default();
+        if let Some(seg_entry) = seg_map.get_mut(id) {
+            if loc.seq_nr > *seg_entry {
+                *seg_entry = loc.seq_nr;
+            }
+        } else {
+            seg_map.insert(String::from(id), loc.seq_nr);
         }
     }
 
@@ -234,15 +239,20 @@ impl WalIndex {
                 continue;
             }
             seen.push(String::from(s));
-            self.tag_index
-                .entry(String::from(s))
-                .or_default()
-                .push(loc.clone());
+            if let Some(entries) = self.tag_index.get_mut(s) {
+                entries.push(loc.clone());
+            } else {
+                self.tag_index.insert(String::from(s), vec![loc.clone()]);
+            }
         }
     }
 
-    fn record_delete_marker(&mut self, id: PersistenceId, to_seq_nr: u64, segment_id: u64) {
-        let ent = self.entities.entry(id.clone()).or_default();
+    fn record_delete_marker_str(&mut self, id: &str, to_seq_nr: u64, segment_id: u64) {
+        let ent = if let Some(ent) = self.entities.get_mut(id) {
+            ent
+        } else {
+            self.entities.entry(String::from(id)).or_default()
+        };
         if to_seq_nr > ent.deleted_to {
             ent.deleted_to = to_seq_nr;
         }
@@ -254,14 +264,13 @@ impl WalIndex {
         }
         ent.records.retain(|r| r.seq_nr > ent.deleted_to);
 
-        let seg_entry = self
-            .segment_max_seq
-            .entry(segment_id)
-            .or_default()
-            .entry(id)
-            .or_insert(0);
-        if to_seq_nr > *seg_entry {
-            *seg_entry = to_seq_nr;
+        let seg_map = self.segment_max_seq.entry(segment_id).or_default();
+        if let Some(seg_entry) = seg_map.get_mut(id) {
+            if to_seq_nr > *seg_entry {
+                *seg_entry = to_seq_nr;
+            }
+        } else {
+            seg_map.insert(String::from(id), to_seq_nr);
         }
     }
 
@@ -273,7 +282,7 @@ impl WalIndex {
             }
             let all_obsolete = entity_maxes.iter().all(|(id, &max_seq)| {
                 self.entities
-                    .get(id)
+                    .get(id.as_str())
                     .is_some_and(|e| e.deleted_to >= max_seq && e.latest_segment_id > seg_id)
             });
             if all_obsolete {
@@ -296,6 +305,12 @@ impl WalIndex {
 }
 
 enum WalCmd {
+    AppendUntagged {
+        id: PersistenceId,
+        expected_seq_nr: u64,
+        payloads: Vec<Vec<u8>>,
+        reply: LocalReplyTo<Result<u64, JournalError>>,
+    },
     Append {
         id: PersistenceId,
         expected_seq_nr: u64,
@@ -541,11 +556,35 @@ impl TokioWal {
         expected_seq_nr: u64,
         payloads: Vec<Vec<u8>>,
     ) -> Result<u64, JournalError> {
-        let entries = payloads
-            .into_iter()
-            .map(|payload| (Vec::new(), payload))
-            .collect();
-        self.append_tagged_raw(id, expected_seq_nr, entries).await
+        if payloads.is_empty() {
+            let current = self.inner.state.borrow().index.last_seq_nr(id);
+            if current != expected_seq_nr {
+                return Err(JournalError::SequenceConflict {
+                    persistence_id: id.clone(),
+                    expected: expected_seq_nr,
+                    actual: current,
+                });
+            }
+            return Ok(current);
+        }
+
+        let (reply, rx) = LocalReplyTo::channel();
+        let waker = {
+            let mut s = self.inner.state.borrow_mut();
+            if s.closed || s.flusher_exited {
+                return Err(JournalError::Closed);
+            }
+            s.push_cmd(WalCmd::AppendUntagged {
+                id: id.clone(),
+                expected_seq_nr,
+                payloads,
+                reply,
+            })
+        };
+        if let Some(w) = waker {
+            w.wake();
+        }
+        rx.await.map_err(|_| JournalError::Closed)?
     }
 
     /// Appends raw encoded event payloads with per-event UTF-8 projection tags for `id`.
@@ -670,7 +709,7 @@ impl TokioWal {
             .index
             .entities
             .keys()
-            .cloned()
+            .map(|k| PersistenceId::new(k.clone()))
             .collect()
     }
 
@@ -697,8 +736,14 @@ impl TokioWal {
             s.index
                 .entities
                 .iter()
-                .filter(|(id, _)| predicate(id))
-                .map(|(id, ent)| (id.clone(), ent.deleted_to))
+                .filter_map(|(id, ent)| {
+                    let pid = PersistenceId::new(id.clone());
+                    if predicate(&pid) {
+                        Some((pid, ent.deleted_to))
+                    } else {
+                        None
+                    }
+                })
                 .collect()
         };
 
@@ -760,7 +805,7 @@ impl TokioWal {
             let locs: Vec<WalFrameLoc> = s
                 .index
                 .entities
-                .get(id)
+                .get(id.as_str())
                 .map(|ent| {
                     ent.records
                         .iter()
@@ -935,10 +980,19 @@ impl<E: 'static, C: Codec<E> + 'static> TaggedEventStream<E> for TypedWalJournal
     }
 }
 
+enum StagedFrames {
+    SingleUntagged {
+        rel_offset: usize,
+        len: usize,
+        seq_nr: u64,
+    },
+    Many(Vec<(usize, usize, u64, Vec<String>)>),
+}
+
 struct StagedAppend {
     id: PersistenceId,
     new_seq: u64,
-    frames: Vec<(usize, usize, u64, Vec<String>)>,
+    frames: StagedFrames,
     reply: LocalReplyTo<Result<u64, JournalError>>,
 }
 
@@ -957,16 +1011,35 @@ async fn flusher_loop(
     let mut last_sync = Instant::now();
     let mut dirty_since_sync = false;
 
+    let mut batch: Vec<WalCmd> = Vec::new();
+    let mut staged: Vec<StagedAppend> = Vec::new();
+    let mut staged_deletes: Vec<StagedDelete> = Vec::new();
+    let mut batch_buf: Vec<u8> = Vec::with_capacity(4096);
+    let mut flush_replies: Vec<LocalReplyTo<Result<(), JournalError>>> = Vec::new();
+    let mut prune_replies: Vec<LocalReplyTo<Result<usize, JournalError>>> = Vec::new();
+    let mut close_replies: Vec<LocalReplyTo<Result<(), JournalError>>> = Vec::new();
+    let mut immediate_errors: Vec<(LocalReplyTo<Result<u64, JournalError>>, JournalError)> =
+        Vec::new();
+    let mut immediate_ok_seqs: Vec<(LocalReplyTo<Result<u64, JournalError>>, u64)> = Vec::new();
+    let mut immediate_delete_errors: Vec<(LocalReplyTo<Result<(), JournalError>>, JournalError)> =
+        Vec::new();
+    let mut tentative_seq: BTreeMap<String, u64> = BTreeMap::new();
+    let mut tentative_del: BTreeMap<String, u64> = BTreeMap::new();
+    let mut success_replies: Vec<(LocalReplyTo<Result<u64, JournalError>>, u64)> = Vec::new();
+    let mut delete_replies: Vec<LocalReplyTo<Result<(), JournalError>>> = Vec::new();
+
     loop {
-        let batch: Vec<WalCmd> = poll_fn(|cx| {
+        batch.clear();
+        let has_work = poll_fn(|cx| {
             let mut s = state.borrow_mut();
             if !s.queue.is_empty() {
                 let cap = s.config.max_batch_ops;
-                let mut drained = Vec::with_capacity(s.queue.len().min(cap));
-                while drained.len() < cap {
+                let want = s.queue.len().min(cap);
+                batch.reserve(want);
+                while batch.len() < cap {
                     if let Some(cmd) = s.queue.pop_front() {
                         let is_close = matches!(cmd, WalCmd::Close { .. });
-                        drained.push(cmd);
+                        batch.push(cmd);
                         if is_close {
                             break;
                         }
@@ -974,10 +1047,10 @@ async fn flusher_loop(
                         break;
                     }
                 }
-                return Poll::Ready(drained);
+                return Poll::Ready(true);
             }
             if s.closed {
-                return Poll::Ready(Vec::new());
+                return Poll::Ready(false);
             }
             if s.flusher_waker
                 .as_ref()
@@ -989,48 +1062,157 @@ async fn flusher_loop(
         })
         .await;
 
-        if batch.is_empty() {
+        if !has_work {
             break;
         }
 
-        let (dir_path, config) = {
-            let s = state.borrow();
-            (s.dir_path.clone(), s.config)
-        };
+        let config = state.borrow().config;
+        let track_tentative = batch.len() > 1;
 
-        let mut staged: Vec<StagedAppend> = Vec::new();
-        let mut staged_deletes: Vec<StagedDelete> = Vec::new();
-        let mut batch_buf: Vec<u8> = Vec::new();
-        let mut flush_replies: Vec<LocalReplyTo<Result<(), JournalError>>> = Vec::new();
-        let mut prune_replies: Vec<LocalReplyTo<Result<usize, JournalError>>> = Vec::new();
-        let mut close_replies: Vec<LocalReplyTo<Result<(), JournalError>>> = Vec::new();
-        let mut immediate_errors: Vec<(LocalReplyTo<Result<u64, JournalError>>, JournalError)> =
-            Vec::new();
-        let mut immediate_ok_seqs: Vec<(LocalReplyTo<Result<u64, JournalError>>, u64)> = Vec::new();
-        let mut immediate_delete_errors: Vec<(
-            LocalReplyTo<Result<(), JournalError>>,
-            JournalError,
-        )> = Vec::new();
+        staged.clear();
+        staged_deletes.clear();
+        batch_buf.clear();
+        flush_replies.clear();
+        prune_replies.clear();
+        close_replies.clear();
+        immediate_errors.clear();
+        immediate_ok_seqs.clear();
+        immediate_delete_errors.clear();
+        if track_tentative {
+            tentative_seq.clear();
+            tentative_del.clear();
+        }
         let mut force_sync = false;
 
         {
             let s = state.borrow();
-            let mut tentative_seq: BTreeMap<PersistenceId, u64> = BTreeMap::new();
-            let mut tentative_del: BTreeMap<PersistenceId, u64> = BTreeMap::new();
             let ts = now_unix_nanos();
 
-            for cmd in batch {
+            for cmd in batch.drain(..) {
                 match cmd {
+                    WalCmd::AppendUntagged {
+                        id,
+                        expected_seq_nr,
+                        payloads,
+                        reply,
+                    } => {
+                        let current_seq = if track_tentative {
+                            tentative_seq
+                                .get(id.as_str())
+                                .copied()
+                                .unwrap_or_else(|| s.index.last_seq_nr(&id))
+                        } else {
+                            s.index.last_seq_nr(&id)
+                        };
+                        if current_seq != expected_seq_nr {
+                            immediate_errors.push((
+                                reply,
+                                JournalError::SequenceConflict {
+                                    persistence_id: id,
+                                    expected: expected_seq_nr,
+                                    actual: current_seq,
+                                },
+                            ));
+                            continue;
+                        }
+
+                        if payloads.len() == 1 {
+                            let seq = current_seq.saturating_add(1);
+                            let rel_offset = batch_buf.len();
+                            match encode_event_frame(
+                                id.as_str(),
+                                seq,
+                                ts,
+                                &payloads[0],
+                                config.max_frame_bytes,
+                                &mut batch_buf,
+                            ) {
+                                Ok(frame_len) => {
+                                    if track_tentative {
+                                        if let Some(slot) = tentative_seq.get_mut(id.as_str()) {
+                                            *slot = seq;
+                                        } else {
+                                            tentative_seq.insert(String::from(id.as_str()), seq);
+                                        }
+                                    }
+                                    staged.push(StagedAppend {
+                                        id,
+                                        new_seq: seq,
+                                        frames: StagedFrames::SingleUntagged {
+                                            rel_offset,
+                                            len: frame_len,
+                                            seq_nr: seq,
+                                        },
+                                        reply,
+                                    });
+                                }
+                                Err(err) => {
+                                    batch_buf.truncate(rel_offset);
+                                    immediate_errors.push((reply, err.into()));
+                                }
+                            }
+                            continue;
+                        }
+
+                        let cmd_buf_start = batch_buf.len();
+                        let mut frames = Vec::with_capacity(payloads.len());
+                        let mut seq = current_seq;
+                        let mut encode_err: Option<JournalError> = None;
+
+                        for payload in payloads {
+                            seq = seq.saturating_add(1);
+                            let rel_offset = batch_buf.len();
+                            match encode_event_frame(
+                                id.as_str(),
+                                seq,
+                                ts,
+                                &payload,
+                                config.max_frame_bytes,
+                                &mut batch_buf,
+                            ) {
+                                Ok(frame_len) => {
+                                    frames.push((rel_offset, frame_len, seq, Vec::new()));
+                                }
+                                Err(err) => {
+                                    batch_buf.truncate(cmd_buf_start);
+                                    encode_err = Some(err.into());
+                                    break;
+                                }
+                            }
+                        }
+
+                        if let Some(err) = encode_err {
+                            immediate_errors.push((reply, err));
+                        } else {
+                            if track_tentative {
+                                if let Some(slot) = tentative_seq.get_mut(id.as_str()) {
+                                    *slot = seq;
+                                } else {
+                                    tentative_seq.insert(String::from(id.as_str()), seq);
+                                }
+                            }
+                            staged.push(StagedAppend {
+                                id,
+                                new_seq: seq,
+                                frames: StagedFrames::Many(frames),
+                                reply,
+                            });
+                        }
+                    }
                     WalCmd::Append {
                         id,
                         expected_seq_nr,
                         entries,
                         reply,
                     } => {
-                        let current_seq = tentative_seq
-                            .get(&id)
-                            .copied()
-                            .unwrap_or_else(|| s.index.last_seq_nr(&id));
+                        let current_seq = if track_tentative {
+                            tentative_seq
+                                .get(id.as_str())
+                                .copied()
+                                .unwrap_or_else(|| s.index.last_seq_nr(&id))
+                        } else {
+                            s.index.last_seq_nr(&id)
+                        };
                         if current_seq != expected_seq_nr {
                             immediate_errors.push((
                                 reply,
@@ -1074,11 +1256,17 @@ async fn flusher_loop(
                         if let Some(err) = encode_err {
                             immediate_errors.push((reply, err));
                         } else {
-                            tentative_seq.insert(id.clone(), seq);
+                            if track_tentative {
+                                if let Some(slot) = tentative_seq.get_mut(id.as_str()) {
+                                    *slot = seq;
+                                } else {
+                                    tentative_seq.insert(String::from(id.as_str()), seq);
+                                }
+                            }
                             staged.push(StagedAppend {
                                 id,
                                 new_seq: seq,
-                                frames,
+                                frames: StagedFrames::Many(frames),
                                 reply,
                             });
                         }
@@ -1096,19 +1284,31 @@ async fn flusher_loop(
                             &mut batch_buf,
                         ) {
                             Ok(_) => {
-                                let current_seq = tentative_seq
-                                    .get(&id)
-                                    .copied()
-                                    .unwrap_or_else(|| s.index.last_seq_nr(&id));
-                                if to_seq_nr > current_seq {
-                                    tentative_seq.insert(id.clone(), to_seq_nr);
-                                }
-                                let current_del = tentative_del
-                                    .get(&id)
-                                    .copied()
-                                    .unwrap_or_else(|| s.index.deleted_to(&id));
-                                if to_seq_nr > current_del {
-                                    tentative_del.insert(id.clone(), to_seq_nr);
+                                if track_tentative {
+                                    let current_seq = tentative_seq
+                                        .get(id.as_str())
+                                        .copied()
+                                        .unwrap_or_else(|| s.index.last_seq_nr(&id));
+                                    if to_seq_nr > current_seq {
+                                        if let Some(slot) = tentative_seq.get_mut(id.as_str()) {
+                                            *slot = to_seq_nr;
+                                        } else {
+                                            tentative_seq
+                                                .insert(String::from(id.as_str()), to_seq_nr);
+                                        }
+                                    }
+                                    let current_del = tentative_del
+                                        .get(id.as_str())
+                                        .copied()
+                                        .unwrap_or_else(|| s.index.deleted_to(&id));
+                                    if to_seq_nr > current_del {
+                                        if let Some(slot) = tentative_del.get_mut(id.as_str()) {
+                                            *slot = to_seq_nr;
+                                        } else {
+                                            tentative_del
+                                                .insert(String::from(id.as_str()), to_seq_nr);
+                                        }
+                                    }
                                 }
                                 staged_deletes.push(StagedDelete {
                                     id,
@@ -1128,14 +1328,22 @@ async fn flusher_loop(
                         reply,
                     } => {
                         events.sort_by_key(|ev| ev.seq_nr);
-                        let mut cur_seq = tentative_seq
-                            .get(&id)
-                            .copied()
-                            .unwrap_or_else(|| s.index.last_seq_nr(&id));
-                        let mut cur_del = tentative_del
-                            .get(&id)
-                            .copied()
-                            .unwrap_or_else(|| s.index.deleted_to(&id));
+                        let mut cur_seq = if track_tentative {
+                            tentative_seq
+                                .get(id.as_str())
+                                .copied()
+                                .unwrap_or_else(|| s.index.last_seq_nr(&id))
+                        } else {
+                            s.index.last_seq_nr(&id)
+                        };
+                        let mut cur_del = if track_tentative {
+                            tentative_del
+                                .get(id.as_str())
+                                .copied()
+                                .unwrap_or_else(|| s.index.deleted_to(&id))
+                        } else {
+                            s.index.deleted_to(&id)
+                        };
 
                         let cmd_buf_start = batch_buf.len();
                         let mut pending_dels: Vec<u64> = Vec::new();
@@ -1221,8 +1429,10 @@ async fn flusher_loop(
                             immediate_ok_seqs.push((reply, cur_seq));
                         } else {
                             force_sync = true;
-                            tentative_seq.insert(id.clone(), cur_seq);
-                            tentative_del.insert(id.clone(), cur_del);
+                            if track_tentative {
+                                tentative_seq.insert(String::from(id.as_str()), cur_seq);
+                                tentative_del.insert(String::from(id.as_str()), cur_del);
+                            }
                             for del_to in pending_dels {
                                 staged_deletes.push(StagedDelete {
                                     id: id.clone(),
@@ -1233,7 +1443,7 @@ async fn flusher_loop(
                             staged.push(StagedAppend {
                                 id,
                                 new_seq: cur_seq,
-                                frames,
+                                frames: StagedFrames::Many(frames),
                                 reply,
                             });
                         }
@@ -1245,13 +1455,13 @@ async fn flusher_loop(
             }
         }
 
-        for (reply, err) in immediate_errors {
+        for (reply, err) in immediate_errors.drain(..) {
             let _ = reply.send(Err(err));
         }
-        for (reply, seq) in immediate_ok_seqs {
+        for (reply, seq) in immediate_ok_seqs.drain(..) {
             let _ = reply.send(Ok(seq));
         }
-        for (reply, err) in immediate_delete_errors {
+        for (reply, err) in immediate_delete_errors.drain(..) {
             let _ = reply.send(Err(err));
         }
 
@@ -1272,20 +1482,25 @@ async fn flusher_loop(
 
             let total_bytes = batch_buf.len() as u64;
             let file_arc = Arc::clone(&active_file);
-            let dir_for_write = dir_path.clone();
+            let dir_for_write = if need_rotate {
+                Some(state.borrow().dir_path.clone())
+            } else {
+                None
+            };
             let cur_seg = active_segment_id;
             let cur_off = write_offset;
             let was_dirty = dirty_since_sync;
+            let owned_buf = core::mem::take(&mut batch_buf);
 
-            let write_outcome = tokio::task::spawn_blocking(
-                move || -> Result<(u64, u64, u64, bool, bool), JournalError> {
+            let (write_outcome, recycled_buf) = match tokio::task::spawn_blocking(move || {
+                let res = (|| -> Result<(u64, u64, u64, bool, bool), JournalError> {
                     let mut guard = file_arc.lock().unwrap_or_else(|e| e.into_inner());
                     let mut fdatasyncs = 0u64;
                     let mut rotated = false;
                     let mut seg_id = cur_seg;
                     let mut base_offset = cur_off;
 
-                    if need_rotate {
+                    if let Some(dir_for_write) = dir_for_write {
                         if was_dirty && let Some(file) = guard.as_mut() {
                             file.sync_data().map_err(io_err_to_journal)?;
                             fdatasyncs += 1;
@@ -1304,7 +1519,7 @@ async fn flusher_loop(
                     }
 
                     let file = guard.as_mut().ok_or(JournalError::Closed)?;
-                    if let Err(err) = write_all_at_blocking(file, &batch_buf, base_offset) {
+                    if let Err(err) = write_all_at_blocking(file, &owned_buf, base_offset) {
                         let _ = file.set_len(base_offset);
                         return Err(err);
                     }
@@ -1317,11 +1532,19 @@ async fn flusher_loop(
                     }
 
                     Ok((seg_id, base_offset, fdatasyncs, rotated, synced))
-                },
-            )
+                })();
+                (res, owned_buf)
+            })
             .await
-            .map_err(|_| JournalError::Closed)
-            .and_then(|r| r);
+            {
+                Ok(pair) => pair,
+                Err(_) => (Err(JournalError::Closed), Vec::new()),
+            };
+            batch_buf = if recycled_buf.capacity() > 256 * 1024 {
+                Vec::with_capacity(4096)
+            } else {
+                recycled_buf
+            };
 
             match write_outcome {
                 Ok((new_seg_id, base_offset, fdatasyncs, rotated, synced)) => {
@@ -1335,8 +1558,8 @@ async fn flusher_loop(
                     }
 
                     let mut frame_count = 0u64;
-                    let mut success_replies = Vec::with_capacity(staged.len());
-                    let mut delete_replies = Vec::with_capacity(staged_deletes.len());
+                    success_replies.clear();
+                    delete_replies.clear();
 
                     {
                         let mut s = state.borrow_mut();
@@ -1345,36 +1568,60 @@ async fn flusher_loop(
                         }
                         s.metrics.fdatasyncs += fdatasyncs;
                         for item in staged.drain(..) {
-                            for (rel_off, len, seq_nr, tags) in item.frames {
-                                frame_count += 1;
-                                let abs_offset = base_offset.saturating_add(rel_off as u64);
-                                s.index.record_frame(
-                                    item.id.clone(),
-                                    WalFrameLoc {
-                                        segment_id: active_segment_id,
-                                        offset: abs_offset,
-                                        len,
-                                        seq_nr,
-                                    },
-                                );
-                                if !tags.is_empty() {
-                                    s.index.record_tagged_frame(
-                                        &tags,
-                                        TaggedWalLoc {
+                            match item.frames {
+                                StagedFrames::SingleUntagged {
+                                    rel_offset,
+                                    len,
+                                    seq_nr,
+                                } => {
+                                    frame_count += 1;
+                                    let abs_offset = base_offset.saturating_add(rel_offset as u64);
+                                    s.index.record_frame_str(
+                                        item.id.as_str(),
+                                        WalFrameLoc {
                                             segment_id: active_segment_id,
                                             offset: abs_offset,
                                             len,
                                             seq_nr,
-                                            persistence_id: item.id.clone(),
                                         },
                                     );
+                                }
+                                StagedFrames::Many(frames) => {
+                                    for (rel_off, len, seq_nr, tags) in frames {
+                                        frame_count += 1;
+                                        let abs_offset = base_offset.saturating_add(rel_off as u64);
+                                        s.index.record_frame_str(
+                                            item.id.as_str(),
+                                            WalFrameLoc {
+                                                segment_id: active_segment_id,
+                                                offset: abs_offset,
+                                                len,
+                                                seq_nr,
+                                            },
+                                        );
+                                        if !tags.is_empty() {
+                                            s.index.record_tagged_frame(
+                                                &tags,
+                                                TaggedWalLoc {
+                                                    segment_id: active_segment_id,
+                                                    offset: abs_offset,
+                                                    len,
+                                                    seq_nr,
+                                                    persistence_id: item.id.clone(),
+                                                },
+                                            );
+                                        }
+                                    }
                                 }
                             }
                             success_replies.push((item.reply, item.new_seq));
                         }
                         for del in staged_deletes.drain(..) {
-                            s.index
-                                .record_delete_marker(del.id, del.to_seq_nr, active_segment_id);
+                            s.index.record_delete_marker_str(
+                                del.id.as_str(),
+                                del.to_seq_nr,
+                                active_segment_id,
+                            );
                             if let Some(reply) = del.reply {
                                 delete_replies.push(reply);
                             }
@@ -1385,19 +1632,19 @@ async fn flusher_loop(
                         s.metrics.flushes += 1;
                     }
 
-                    for (reply, seq) in success_replies {
+                    for (reply, seq) in success_replies.drain(..) {
                         let _ = reply.send(Ok(seq));
                     }
-                    for reply in delete_replies {
+                    for reply in delete_replies.drain(..) {
                         let _ = reply.send(Ok(()));
                     }
                 }
                 Err(err) => {
                     io_failure = Some(err.clone());
-                    for item in staged {
+                    for item in staged.drain(..) {
                         let _ = item.reply.send(Err(err.clone()));
                     }
-                    for del in staged_deletes {
+                    for del in staged_deletes.drain(..) {
                         if let Some(reply) = del.reply {
                             let _ = reply.send(Err(err.clone()));
                         }
@@ -1429,7 +1676,7 @@ async fn flusher_loop(
             }
         }
 
-        for reply in flush_replies {
+        for reply in flush_replies.drain(..) {
             match &io_failure {
                 Some(err) => {
                     let _ = reply.send(Err(err.clone()));
@@ -1441,11 +1688,13 @@ async fn flusher_loop(
         }
 
         if !prune_replies.is_empty() {
-            let prunable = state
-                .borrow()
-                .index
-                .collect_prunable_segments(active_segment_id);
-            let dir_for_prune = dir_path.clone();
+            let (prunable, dir_for_prune) = {
+                let s = state.borrow();
+                (
+                    s.index.collect_prunable_segments(active_segment_id),
+                    s.dir_path.clone(),
+                )
+            };
 
             let (removed_segs, prune_err) = tokio::task::spawn_blocking(move || {
                 let mut removed = Vec::new();
@@ -1474,7 +1723,7 @@ async fn flusher_loop(
                 }
             }
 
-            for reply in prune_replies {
+            for reply in prune_replies.drain(..) {
                 match &prune_err {
                     Some(err) => {
                         let _ = reply.send(Err(err.clone()));
@@ -1503,7 +1752,7 @@ async fn flusher_loop(
                 s.flusher_waker = None;
                 s.queue.drain(..).collect::<Vec<_>>()
             };
-            for reply in close_replies {
+            for reply in close_replies.drain(..) {
                 let _ = reply.send(close_res.clone());
             }
             fail_remaining_cmds(pending_after_close);
@@ -1534,7 +1783,7 @@ async fn flusher_loop(
 fn fail_remaining_cmds(cmds: Vec<WalCmd>) {
     for cmd in cmds {
         match cmd {
-            WalCmd::Append { reply, .. } => {
+            WalCmd::AppendUntagged { reply, .. } | WalCmd::Append { reply, .. } => {
                 let _ = reply.send(Err(JournalError::Closed));
             }
             WalCmd::DeleteTo { reply, .. } => {
@@ -2180,12 +2429,17 @@ fn open_wal_blocking(
             recovery.truncated_tail_bytes += scan.truncated_tail_bytes;
 
             for frame in scan.frames {
-                let pid = PersistenceId::try_new(frame.persistence_id)
-                    .map_err(|e| JournalError::CorruptData(e.to_string()))?;
+                if frame.persistence_id.is_empty()
+                    || frame.persistence_id.len() > actor_core::MAX_PERSISTENCE_ID_BYTES
+                {
+                    return Err(JournalError::CorruptData(String::from(
+                        "invalid persistence id length in WAL frame",
+                    )));
+                }
                 match frame.kind {
                     WalRecordKind::Event => {
-                        index.record_frame(
-                            pid,
+                        index.record_frame_str(
+                            frame.persistence_id,
                             WalFrameLoc {
                                 segment_id: seg_id,
                                 offset: frame.frame_offset as u64,
@@ -2195,8 +2449,10 @@ fn open_wal_blocking(
                         );
                     }
                     WalRecordKind::TaggedEvent => {
-                        index.record_frame(
-                            pid.clone(),
+                        let pid = PersistenceId::try_new(frame.persistence_id)
+                            .map_err(|e| JournalError::CorruptData(e.to_string()))?;
+                        index.record_frame_str(
+                            pid.as_str(),
                             WalFrameLoc {
                                 segment_id: seg_id,
                                 offset: frame.frame_offset as u64,
@@ -2216,7 +2472,7 @@ fn open_wal_blocking(
                         );
                     }
                     WalRecordKind::DeleteTo => {
-                        index.record_delete_marker(pid, frame.seq_nr, seg_id);
+                        index.record_delete_marker_str(frame.persistence_id, frame.seq_nr, seg_id);
                     }
                 }
             }
@@ -2303,9 +2559,18 @@ fn write_all_at_blocking(file: &mut File, buf: &[u8], offset: u64) -> Result<(),
     if buf.is_empty() {
         return Ok(());
     }
-    file.seek(SeekFrom::Start(offset))
-        .map_err(io_err_to_journal)?;
-    file.write_all(buf).map_err(io_err_to_journal)
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        file.write_all_at(buf, offset).map_err(io_err_to_journal)
+    }
+    #[cfg(not(unix))]
+    {
+        use std::io::{Seek, SeekFrom};
+        file.seek(SeekFrom::Start(offset))
+            .map_err(io_err_to_journal)?;
+        file.write_all(buf).map_err(io_err_to_journal)
+    }
 }
 
 fn read_exact_at_blocking(
@@ -2314,17 +2579,34 @@ fn read_exact_at_blocking(
     total_len: usize,
 ) -> Result<Vec<u8>, JournalError> {
     let mut out = vec![0u8; total_len];
-    file.seek(SeekFrom::Start(offset))
-        .map_err(io_err_to_journal)?;
-    file.read_exact(&mut out).map_err(|err| {
-        if err.kind() == ErrorKind::UnexpectedEof {
-            JournalError::CorruptData(format!(
-                "unexpected EOF reading {total_len} bytes at offset {offset}"
-            ))
-        } else {
-            io_err_to_journal(err)
-        }
-    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        file.read_exact_at(&mut out, offset).map_err(|err| {
+            if err.kind() == ErrorKind::UnexpectedEof {
+                JournalError::CorruptData(format!(
+                    "unexpected EOF reading {total_len} bytes at offset {offset}"
+                ))
+            } else {
+                io_err_to_journal(err)
+            }
+        })?;
+    }
+    #[cfg(not(unix))]
+    {
+        use std::io::{Read, Seek, SeekFrom};
+        file.seek(SeekFrom::Start(offset))
+            .map_err(io_err_to_journal)?;
+        file.read_exact(&mut out).map_err(|err| {
+            if err.kind() == ErrorKind::UnexpectedEof {
+                JournalError::CorruptData(format!(
+                    "unexpected EOF reading {total_len} bytes at offset {offset}"
+                ))
+            } else {
+                io_err_to_journal(err)
+            }
+        })?;
+    }
     Ok(out)
 }
 

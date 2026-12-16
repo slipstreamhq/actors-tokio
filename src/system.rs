@@ -53,12 +53,52 @@ struct SystemActorHandle {
     kill_fn: Box<dyn Fn()>,
 }
 
+trait TrackedActorOps {
+    fn metrics(&self) -> MailboxMetrics;
+    fn inspect(&self, reply: ReplyTo<ActorSysStatus>) -> bool;
+    fn drain_and_stop(&self);
+    fn kill(&self);
+}
+
+impl<M: 'static> TrackedActorOps for LocalRef<M> {
+    fn metrics(&self) -> MailboxMetrics {
+        LocalRef::metrics(self)
+    }
+
+    fn inspect(&self, reply: ReplyTo<ActorSysStatus>) -> bool {
+        self.request_sys_status(reply)
+    }
+
+    fn drain_and_stop(&self) {
+        let _ = LocalRef::drain_and_stop(self);
+    }
+
+    fn kill(&self) {
+        let _ = LocalRef::kill(self);
+    }
+}
+
+impl<M: Send + 'static> TrackedActorOps for ActorRef<M> {
+    fn metrics(&self) -> MailboxMetrics {
+        ActorRef::metrics(self)
+    }
+
+    fn inspect(&self, reply: ReplyTo<ActorSysStatus>) -> bool {
+        self.request_sys_status(reply)
+    }
+
+    fn drain_and_stop(&self) {
+        let _ = ActorRef::drain_and_stop(self);
+    }
+
+    fn kill(&self) {
+        let _ = ActorRef::kill(self);
+    }
+}
+
 struct TrackedActor {
     type_name: &'static str,
-    metrics_fn: Box<dyn Fn() -> MailboxMetrics>,
-    inspect_fn: Box<dyn Fn(ReplyTo<ActorSysStatus>) -> bool>,
-    stop_fn: Box<dyn Fn()>,
-    kill_fn: Box<dyn Fn()>,
+    ops: Box<dyn TrackedActorOps>,
 }
 
 type EntityInspectFn = Box<dyn Fn(ReplyTo<ActorSysStatus>) -> bool>;
@@ -76,6 +116,8 @@ struct SystemInner {
     shutdown_hooks: RefCell<Vec<SystemActorHandle>>,
     region_observers: RefCell<Vec<RegionObserverFn>>,
     dead_letter: RefCell<Option<SendDeadLetterHook>>,
+    cached_dead_letter_send: RefCell<Option<SendDeadLetterHook>>,
+    cached_dead_letter_local: RefCell<Option<DeadLetterHook>>,
     dead_letter_count: Arc<AtomicU64>,
     spawned_actors: Cell<u64>,
     active_actors: Rc<Cell<usize>>,
@@ -134,6 +176,8 @@ impl LocalActorSystem {
                 shutdown_hooks: RefCell::new(Vec::new()),
                 region_observers: RefCell::new(Vec::new()),
                 dead_letter: RefCell::new(None),
+                cached_dead_letter_send: RefCell::new(None),
+                cached_dead_letter_local: RefCell::new(None),
                 dead_letter_count: Arc::new(AtomicU64::new(0)),
                 spawned_actors: Cell::new(0),
                 active_actors: Rc::new(Cell::new(0)),
@@ -434,7 +478,7 @@ impl LocalActorSystem {
         {
             let actors = self.inner.actors.borrow();
             if let Some(entry) = actors.get(&actor_id) {
-                return (entry.inspect_fn)(reply);
+                return entry.ops.inspect(reply);
             }
         }
         let entities = self.inner.entity_inspectors.borrow();
@@ -465,7 +509,7 @@ impl LocalActorSystem {
             let actors = self.inner.actors.borrow();
             top_mailboxes.reserve(actors.len());
             for (&actor_id, entry) in actors.iter() {
-                let mb = (entry.metrics_fn)();
+                let mb = entry.ops.metrics();
                 total_queued_messages = total_queued_messages.saturating_add(mb.user_len);
                 total_enqueued = total_enqueued.saturating_add(mb.enqueued_total);
                 total_dropped = total_dropped.saturating_add(mb.dropped_total);
@@ -615,28 +659,42 @@ impl LocalActorSystem {
     /// spawned subsequently on this system.
     pub fn set_dead_letter_hook(&self, hook: SendDeadLetterHook) {
         *self.inner.dead_letter.borrow_mut() = Some(hook);
+        *self.inner.cached_dead_letter_send.borrow_mut() = None;
+        *self.inner.cached_dead_letter_local.borrow_mut() = None;
     }
 
     fn current_dead_letter_send(&self) -> Option<SendDeadLetterHook> {
+        let mut cache = self.inner.cached_dead_letter_send.borrow_mut();
+        if let Some(hook) = cache.as_ref() {
+            return Some(Arc::clone(hook));
+        }
         let counter = Arc::clone(&self.inner.dead_letter_count);
         let user_hook = self.inner.dead_letter.borrow().clone();
-        Some(Arc::new(move |ev| {
+        let hook: SendDeadLetterHook = Arc::new(move |ev| {
             counter.fetch_add(1, Ordering::Relaxed);
             if let Some(h) = &user_hook {
                 h(ev);
             }
-        }))
+        });
+        *cache = Some(Arc::clone(&hook));
+        Some(hook)
     }
 
     pub(crate) fn current_dead_letter_local(&self) -> Option<DeadLetterHook> {
+        let mut cache = self.inner.cached_dead_letter_local.borrow_mut();
+        if let Some(hook) = cache.as_ref() {
+            return Some(Rc::clone(hook));
+        }
         let counter = Arc::clone(&self.inner.dead_letter_count);
         let user_hook = self.inner.dead_letter.borrow().clone();
-        Some(Rc::new(move |ev| {
+        let hook: DeadLetterHook = Rc::new(move |ev| {
             counter.fetch_add(1, Ordering::Relaxed);
             if let Some(h) = &user_hook {
                 h(ev);
             }
-        }))
+        });
+        *cache = Some(Rc::clone(&hook));
+        Some(hook)
     }
 
     fn track_actor_spawn(&self) -> Rc<Cell<usize>> {
@@ -770,22 +828,11 @@ impl LocalActorSystem {
             let _ = tx_sig.send_system(sig);
         });
 
-        let metrics_ref = addr.clone();
-        let inspect_ref = addr.clone();
-        let stop_ref = addr.clone();
-        let kill_ref = addr.clone();
         self.inner.actors.borrow_mut().insert(
             actor_id,
             TrackedActor {
                 type_name: core::any::type_name::<A>(),
-                metrics_fn: Box::new(move || metrics_ref.metrics()),
-                inspect_fn: Box::new(move |reply| inspect_ref.request_sys_status(reply)),
-                stop_fn: Box::new(move || {
-                    let _ = stop_ref.drain_and_stop();
-                }),
-                kill_fn: Box::new(move || {
-                    let _ = kill_ref.kill();
-                }),
+                ops: Box::new(addr.clone()),
             },
         );
 
@@ -912,22 +959,11 @@ impl LocalActorSystem {
             let _ = tx_sig.send_system(sig);
         });
 
-        let metrics_ref = addr.clone();
-        let inspect_ref = addr.clone();
-        let stop_ref = addr.clone();
-        let kill_ref = addr.clone();
         self.inner.actors.borrow_mut().insert(
             actor_id,
             TrackedActor {
                 type_name: core::any::type_name::<A>(),
-                metrics_fn: Box::new(move || metrics_ref.metrics()),
-                inspect_fn: Box::new(move |reply| inspect_ref.request_sys_status(reply)),
-                stop_fn: Box::new(move || {
-                    let _ = stop_ref.drain_and_stop();
-                }),
-                kill_fn: Box::new(move || {
-                    let _ = kill_ref.kill();
-                }),
+                ops: Box::new(addr.clone()),
             },
         );
 
@@ -994,7 +1030,7 @@ impl LocalActorSystem {
         let tracked = core::mem::take(&mut *self.inner.actors.borrow_mut());
         let hooks = core::mem::take(&mut *self.inner.shutdown_hooks.borrow_mut());
         for handle in tracked.values() {
-            (handle.stop_fn)();
+            handle.ops.drain_and_stop();
         }
         for handle in &hooks {
             (handle.stop_fn)();
@@ -1010,7 +1046,7 @@ impl LocalActorSystem {
         let tracked = core::mem::take(&mut *self.inner.actors.borrow_mut());
         let hooks = core::mem::take(&mut *self.inner.shutdown_hooks.borrow_mut());
         for handle in tracked.values() {
-            (handle.stop_fn)();
+            handle.ops.drain_and_stop();
         }
         for handle in &hooks {
             (handle.stop_fn)();
@@ -1021,7 +1057,7 @@ impl LocalActorSystem {
             .is_err()
         {
             for handle in tracked.values() {
-                (handle.kill_fn)();
+                handle.ops.kill();
             }
             for handle in &hooks {
                 (handle.kill_fn)();
@@ -1037,7 +1073,7 @@ impl LocalActorSystem {
         let tracked = core::mem::take(&mut *self.inner.actors.borrow_mut());
         let hooks = core::mem::take(&mut *self.inner.shutdown_hooks.borrow_mut());
         for handle in tracked.values() {
-            (handle.kill_fn)();
+            handle.ops.kill();
         }
         for handle in &hooks {
             (handle.kill_fn)();

@@ -1687,3 +1687,412 @@ async fn tokio_wal_rotation_pruning_torn_tail_offsets_reminders_and_persistent_r
         sys.shutdown().await;
     }
 }
+
+// ============================================================================
+// 8. Stage 2 adversarial breaker tests: DirectShardTransport fast-path races,
+//    indexed slab LRU eviction, lazy/zero TokioSleepFuture, and WAL edge cases
+// ============================================================================
+
+/// Regression test + design guard for `DirectShardTransport`'s `active_routes`
+/// fast path, `passivate()` causal ordering, bounded-mailbox backpressure +
+/// passivation fallback, trace propagation, indexed slab `LruList` eviction,
+/// and concurrent shutdown races.
+#[tokio::test]
+async fn direct_shard_transport_fast_path_passivation_reactivation_and_shutdown_races() {
+    use std::sync::atomic::AtomicU64;
+
+    enum RaceMsg {
+        Add(u64),
+        Incarnation(ReplyTo<usize>),
+        TraceEcho(ReplyTo<Option<TraceContext>>),
+    }
+
+    struct RaceEntity {
+        incarnation: usize,
+        delivered_sum: Arc<AtomicU64>,
+    }
+
+    impl Actor for RaceEntity {
+        type Msg = RaceMsg;
+        type Error = Infallible;
+
+        async fn handle(
+            &mut self,
+            msg: RaceMsg,
+            ctx: &mut ActorContext<Self>,
+        ) -> Result<(), Infallible> {
+            match msg {
+                RaceMsg::Add(v) => {
+                    self.delivered_sum.fetch_add(v, Ordering::Relaxed);
+                }
+                RaceMsg::Incarnation(reply) => {
+                    let _ = reply.send(self.incarnation);
+                }
+                RaceMsg::TraceEcho(reply) => {
+                    let _ = reply.send(ctx.trace_context());
+                }
+            }
+            Ok(())
+        }
+    }
+
+    let sys = ShardedSystem::builder(4)
+        .name("fastpath-race")
+        .start()
+        .expect("start 4-shard system");
+
+    // 1. Causal ordering regression: passivate(id) followed immediately by
+    //    ask(id, ...) must NOT bypass the queued Passivate via active_routes.
+    let incarnations = Arc::new(AtomicUsize::new(0));
+    let delivered_sum = Arc::new(AtomicU64::new(0));
+    let region = sys
+        .start_region(
+            EntityConfig::default().with_mailbox(MailboxConfig::bounded(4)),
+            {
+                let inc = Arc::clone(&incarnations);
+                let sum = Arc::clone(&delivered_sum);
+                move |_id: &u64| {
+                    let n = inc.fetch_add(1, Ordering::AcqRel) + 1;
+                    RaceEntity {
+                        incarnation: n,
+                        delivered_sum: Arc::clone(&sum),
+                    }
+                }
+            },
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(region.ask(42u64, RaceMsg::Incarnation).await.unwrap(), 1);
+    for expected in 2usize..=21 {
+        region.passivate(42u64).unwrap();
+        let got = region.ask(42u64, RaceMsg::Incarnation).await.unwrap();
+        assert_eq!(
+            got, expected,
+            "immediate ask after passivate must reactivate a fresh entity incarnation"
+        );
+    }
+
+    // 2. Warm fast-path W3C TraceContext propagation.
+    let trace = TraceContext::new(
+        TraceId::generate_from_seed(11, 22),
+        SpanId::generate_from_seed(33),
+        TraceFlags::SAMPLED,
+    );
+    let echoed = with_trace_context(Some(trace), region.ask(42u64, RaceMsg::TraceEcho))
+        .await
+        .unwrap();
+    assert_eq!(echoed, Some(trace));
+
+    // 3. Concurrent hammering (tell + try_tell + entity_ref) across 4 shards
+    //    with small bounded mailbox (cap=4) under continuous passivation storms:
+    //    must deliver every accepted message with zero drops.
+    delivered_sum.store(0, Ordering::Release);
+    let expected_sum = Arc::new(AtomicU64::new(0));
+    let stop_passivator = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+    let pass_region = region.clone();
+    let pass_stop = Arc::clone(&stop_passivator);
+    let passivator = tokio::spawn(async move {
+        let mut round = 0u64;
+        while !pass_stop.load(Ordering::Acquire) {
+            let _ = pass_region.passivate(round % 8);
+            round = round.wrapping_add(1);
+            if round.is_multiple_of(8) {
+                tokio::task::yield_now().await;
+            }
+        }
+    });
+
+    let mut senders = Vec::new();
+    for worker in 0u64..4 {
+        let r = region.clone();
+        let exp = Arc::clone(&expected_sum);
+        senders.push(tokio::spawn(async move {
+            for seq in 1u64..=300 {
+                let id = (worker + seq) % 8;
+                let val = worker * 1000 + seq;
+                r.tell(id, RaceMsg::Add(val)).await.unwrap();
+                exp.fetch_add(val, Ordering::Relaxed);
+                if seq.is_multiple_of(5) && r.try_tell(id, RaceMsg::Add(1)).await.is_ok() {
+                    exp.fetch_add(1, Ordering::Relaxed);
+                }
+                if seq.is_multiple_of(25) {
+                    let _ = r.entity_ref(id).await;
+                }
+            }
+        }));
+    }
+
+    for handle in senders {
+        handle.await.unwrap();
+    }
+    stop_passivator.store(true, Ordering::Release);
+    passivator.await.unwrap();
+
+    // Flush every entity with an ask barrier so all queued messages are processed.
+    for id in 0u64..8 {
+        let _ = region.ask(id, RaceMsg::Incarnation).await.unwrap();
+    }
+    assert_eq!(
+        delivered_sum.load(Ordering::Acquire),
+        expected_sum.load(Ordering::Acquire),
+        "concurrent passivation + backpressure fallback must lose zero messages"
+    );
+
+    // 4. Bounded indexed-slab LRU exact eviction order + free-list reuse.
+    let evicted = Arc::new(std::sync::Mutex::new(Vec::<u64>::new()));
+    struct LruProbeEntity {
+        id: u64,
+        evicted: Arc<std::sync::Mutex<Vec<u64>>>,
+    }
+    impl Actor for LruProbeEntity {
+        type Msg = ReplyTo<u64>;
+        type Error = Infallible;
+        async fn handle(
+            &mut self,
+            reply: ReplyTo<u64>,
+            _ctx: &mut ActorContext<Self>,
+        ) -> Result<(), Infallible> {
+            let _ = reply.send(self.id);
+            Ok(())
+        }
+        async fn on_stop(&mut self, reason: &ExitReason, _ctx: &mut ActorContext<Self>) {
+            if *reason == ExitReason::Passivated {
+                self.evicted.lock().unwrap().push(self.id);
+            }
+        }
+    }
+
+    let lru_sys = ShardedSystem::builder(1).name("lru-exact").start().unwrap();
+    let lru_region = lru_sys
+        .start_region(
+            EntityConfig::default().with_max_entities(Some(3)),
+            {
+                let ev = Arc::clone(&evicted);
+                move |&id: &u64| LruProbeEntity {
+                    id,
+                    evicted: Arc::clone(&ev),
+                }
+            },
+        )
+        .await
+        .unwrap();
+
+    for id in [1u64, 2, 3] {
+        assert_eq!(lru_region.ask(id, |r| r).await.unwrap(), id);
+    }
+    // Touch order: 1 (head->tail), 3 (already tail no-op), 1 again -> LRU order is [2, 3, 1].
+    assert_eq!(lru_region.ask(1, |r| r).await.unwrap(), 1);
+    assert_eq!(lru_region.ask(3, |r| r).await.unwrap(), 3);
+    assert_eq!(lru_region.ask(1, |r| r).await.unwrap(), 1);
+    // Activating 4 evicts 2; activating 5 evicts 3.
+    assert_eq!(lru_region.ask(4, |r| r).await.unwrap(), 4);
+    assert_eq!(lru_region.ask(5, |r| r).await.unwrap(), 5);
+    // Exercise slot reuse across 40 more activations.
+    for id in 6u64..=45 {
+        assert_eq!(lru_region.ask(id, |r| r).await.unwrap(), id);
+    }
+    assert_eq!(lru_region.total_entity_count().await, 3);
+    {
+        let ev = evicted.lock().unwrap();
+        assert_eq!(&ev[..2], &[2, 3], "slab LRU must evict exact oldest entries");
+        assert!(ev.len() >= 42);
+    }
+    lru_sys.shutdown().await;
+
+    // 5. Concurrent shutdown while hammering the fast path must terminate
+    //    promptly with Closed/Unavailable and zero hangs.
+    let hammer_region = region.clone();
+    let hammer = tokio::spawn(async move {
+        let mut saw_closed = false;
+        for i in 0u64..10_000 {
+            if hammer_region.tell(i % 8, RaceMsg::Add(1)).await.is_err() {
+                saw_closed = true;
+                break;
+            }
+            if i.is_multiple_of(16) {
+                tokio::task::yield_now().await;
+            }
+        }
+        saw_closed
+    });
+    tokio::task::yield_now().await;
+    sys.shutdown().await;
+    let saw_closed = tokio::time::timeout(Duration::from_secs(2), hammer)
+        .await
+        .expect("hammer task must not hang on shutdown")
+        .unwrap();
+    assert!(
+        saw_closed || region.tell(0, RaceMsg::Add(1)).await.is_err(),
+        "region must reject sends after shutdown"
+    );
+}
+
+/// Regression test for `TokioLocalRuntime::sleep(Duration::ZERO)` immediate
+/// completion, `ask_timeout(Duration::ZERO, ...)` fast timeout, lazy unpolled
+/// timer drop, `Duration::MAX`, and paused virtual time semantics.
+#[tokio::test]
+async fn tokio_sleep_zero_lazy_cancelled_and_paused_time_edge_cases() {
+    use actors_tokio::ActorRuntime;
+    use core::{
+        future::Future,
+        pin::pin,
+        task::{Context, Poll, Waker},
+    };
+    use std::time::Instant;
+
+    let rt = TokioLocalRuntime::new();
+
+    // 1. Real time: 20 consecutive Duration::ZERO sleeps must NOT hit Tokio's
+    //    1 ms timer wheel (old code took >= 20 ms).
+    let start = Instant::now();
+    for _ in 0..20 {
+        rt.sleep(Duration::ZERO).await;
+    }
+    let zero_elapsed = start.elapsed();
+    assert!(
+        zero_elapsed < Duration::from_millis(10),
+        "20 Duration::ZERO sleeps took {zero_elapsed:?}; expected immediate fast path"
+    );
+
+    // 2. Dropping unpolled timers and Duration::MAX must never panic or hang.
+    for _ in 0..1_000 {
+        let _unused = rt.sleep(Duration::from_secs(60));
+    }
+    let _max_fut = rt.sleep(Duration::MAX);
+
+    // 3. Real time: ask_timeout(Duration::ZERO, ...) on a slow actor must time
+    //    out immediately without stalling 1 ms per call.
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let sys = LocalActorSystem::new();
+            let slow = sys.spawn(|| {
+                AsyncFnActor::new(|reply: ReplyTo<u32>| async move {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    let _ = reply.send(1);
+                    Ok::<(), Infallible>(())
+                })
+            });
+            let t0 = Instant::now();
+            for _ in 0..20 {
+                let res = slow.ask_timeout(Duration::ZERO, |r| r).await;
+                assert_eq!(res, Err(AskError::TimedOut(Duration::ZERO)));
+            }
+            let elapsed = t0.elapsed();
+            assert!(
+                elapsed < Duration::from_millis(10),
+                "20 zero-timeout asks took {elapsed:?}; expected immediate timeout"
+            );
+            sys.shutdown_timeout(Duration::from_millis(20)).await;
+        })
+        .await;
+
+    // 4. Paused virtual time: lazy deadline captured at creation time completes
+    //    without allocation if time already advanced before first poll, and
+    //    respects exact deadline when polled before expiry.
+    tokio::time::pause();
+    let rt_paused = TokioLocalRuntime::new();
+    let mut pre_expired = pin!(rt_paused.sleep(Duration::from_millis(50)));
+    tokio::time::advance(Duration::from_millis(100)).await;
+    let waker = Waker::noop();
+    let mut cx = Context::from_waker(waker);
+    assert_eq!(
+        pre_expired.as_mut().poll(&mut cx),
+        Poll::Ready(()),
+        "sleep whose deadline passed before first poll must be immediately Ready"
+    );
+
+    let mut exact = pin!(rt_paused.sleep(Duration::from_millis(50)));
+    assert_eq!(exact.as_mut().poll(&mut cx), Poll::Pending);
+    tokio::time::advance(Duration::from_millis(49)).await;
+    assert_eq!(exact.as_mut().poll(&mut cx), Poll::Pending);
+    // Tokio's timer wheel has 1 ms tick granularity when paused after real-time fractional ticks.
+    tokio::time::advance(Duration::from_millis(2)).await;
+    assert_eq!(exact.as_mut().poll(&mut cx), Poll::Ready(()));
+
+    // Paused-time auto-advance works end-to-end on lazy TokioSleepFuture.
+    let before_auto = tokio::time::Instant::now();
+    rt_paused.sleep(Duration::from_secs(30)).await;
+    assert!(before_auto.elapsed() >= Duration::from_secs(30));
+}
+
+/// Design guard + regression test for `TokioWal` untagged single/multi-event
+/// fast paths, intra-batch conflict isolation, large (>256 KiB) segment
+/// recovery, and 0-byte empty segment recovery.
+#[tokio::test]
+async fn tokio_wal_untagged_single_multi_conflict_and_large_segment_recovery() {
+    let tmp = TempTestDir::new("wal_edge");
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let wal_dir = tmp.path().join("wal-main");
+            let cfg = WalConfig::default()
+                .with_segment_size_bytes(4 * 1024 * 1024)
+                .with_sync_policy(SyncPolicy::EveryBatch);
+            let wal = TokioWal::open(&wal_dir, cfg).await.unwrap();
+
+            let e1 = PersistenceId::new("entity-single");
+            let e2 = PersistenceId::new("entity-multi");
+            let e3 = PersistenceId::new("entity-tagged");
+
+            // Empty append validates expected_seq_nr without mutating WAL.
+            assert_eq!(wal.append_raw(&e1, 0, Vec::new()).await.unwrap(), 0);
+            assert!(matches!(
+                wal.append_raw(&e1, 5, Vec::new()).await,
+                Err(JournalError::SequenceConflict {
+                    expected: 5,
+                    actual: 0,
+                    ..
+                })
+            ));
+
+            // Coalesce single untagged, multi untagged, tagged, and a conflicting
+            // append into the same group-commit batch.
+            let (r1, r1_conflict, r2, r3) = tokio::join!(
+                wal.append_raw(&e1, 0, vec![b"one".to_vec()]),
+                wal.append_raw(&e1, 0, vec![b"stale".to_vec()]),
+                wal.append_raw(&e2, 0, vec![b"a".to_vec(), b"b".to_vec(), b"c".to_vec()]),
+                wal.append_tagged_raw(&e3, 0, vec![(vec!["orders".to_owned()], b"t1".to_vec())]),
+            );
+            assert_eq!(r1.unwrap(), 1);
+            assert!(matches!(
+                r1_conflict,
+                Err(JournalError::SequenceConflict {
+                    expected: 0,
+                    actual: 1,
+                    ..
+                })
+            ));
+            assert_eq!(r2.unwrap(), 3);
+            assert_eq!(r3.unwrap(), 1);
+
+            // Write > 300 KiB into the active segment to exercise large segment recovery.
+            let big_payload = vec![0xABu8; 4096];
+            let mut seq = 1u64;
+            for _ in 0..80 {
+                seq = wal
+                    .append_raw(&e1, seq, vec![big_payload.clone()])
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(seq, 81);
+            wal.close().await.unwrap();
+
+            // Cold reopen and verify every frame and tag recovered cleanly.
+            let wal2 = TokioWal::open(&wal_dir, cfg).await.unwrap();
+            assert_eq!(wal2.recovery_stats().frames_recovered, 85);
+            let loaded_e1 = wal2.load_raw(&e1, 1).await.unwrap();
+            assert_eq!(loaded_e1.len(), 81);
+            assert_eq!(loaded_e1[0].2, b"one");
+            assert_eq!(loaded_e1[80].2.len(), 4096);
+            let loaded_e2 = wal2.load_raw(&e2, 1).await.unwrap();
+            assert_eq!(loaded_e2.len(), 3);
+            let tagged = wal2.load_tagged_raw("orders", None, 10).await.unwrap();
+            assert_eq!(tagged.len(), 1);
+            assert_eq!(tagged[0].event, b"t1");
+            wal2.close().await.unwrap();
+        })
+        .await;
+}

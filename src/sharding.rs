@@ -22,6 +22,7 @@ use actor_core::{
 use crate::{
     actor_ref::ActorRef,
     runtime::{TokioLocalRuntime, tokio_timeout},
+    sync_loom::RwLock,
     system::LocalActorSystem,
 };
 
@@ -113,10 +114,179 @@ enum ShardCommand<Id, M> {
     },
 }
 
+const LRU_NONE: usize = usize::MAX;
+
+enum LruEntry<Id> {
+    Occupied { id: Id, prev: usize, next: usize },
+    Vacant { next_free: usize },
+}
+
+/// Safe O(1) indexed doubly-linked LRU list avoiding `BTreeMap` churn and `Id::clone` on hits.
+struct LruList<Id> {
+    entries: Vec<LruEntry<Id>>,
+    head: usize,
+    tail: usize,
+    free_head: usize,
+    len: usize,
+}
+
+impl<Id> LruList<Id> {
+    const fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            head: LRU_NONE,
+            tail: LRU_NONE,
+            free_head: LRU_NONE,
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.head = LRU_NONE;
+        self.tail = LRU_NONE;
+        self.free_head = LRU_NONE;
+        self.len = 0;
+    }
+
+    fn push_back(&mut self, id: Id) -> usize {
+        let old_tail = self.tail;
+        let idx = if self.free_head != LRU_NONE {
+            let slot = self.free_head;
+            if let LruEntry::Vacant { next_free } = self.entries[slot] {
+                self.free_head = next_free;
+            }
+            self.entries[slot] = LruEntry::Occupied {
+                id,
+                prev: old_tail,
+                next: LRU_NONE,
+            };
+            slot
+        } else {
+            let slot = self.entries.len();
+            self.entries.push(LruEntry::Occupied {
+                id,
+                prev: old_tail,
+                next: LRU_NONE,
+            });
+            slot
+        };
+
+        if old_tail != LRU_NONE {
+            if let LruEntry::Occupied { next, .. } = &mut self.entries[old_tail] {
+                *next = idx;
+            }
+        } else {
+            self.head = idx;
+        }
+        self.tail = idx;
+        self.len += 1;
+        idx
+    }
+
+    #[inline]
+    fn touch(&mut self, idx: usize) {
+        if idx == LRU_NONE || idx == self.tail {
+            return;
+        }
+        let (prev, next) = match self.entries[idx] {
+            LruEntry::Occupied { prev, next, .. } => (prev, next),
+            LruEntry::Vacant { .. } => return,
+        };
+        if prev != LRU_NONE {
+            if let LruEntry::Occupied { next: pn, .. } = &mut self.entries[prev] {
+                *pn = next;
+            }
+        } else {
+            self.head = next;
+        }
+        if next != LRU_NONE
+            && let LruEntry::Occupied { prev: np, .. } = &mut self.entries[next]
+        {
+            *np = prev;
+        }
+
+        let old_tail = self.tail;
+        if old_tail != LRU_NONE
+            && let LruEntry::Occupied { next: tn, .. } = &mut self.entries[old_tail]
+        {
+            *tn = idx;
+        }
+        if let LruEntry::Occupied {
+            prev: p, next: n, ..
+        } = &mut self.entries[idx]
+        {
+            *p = old_tail;
+            *n = LRU_NONE;
+        }
+        self.tail = idx;
+    }
+
+    fn remove(&mut self, idx: usize) -> Option<Id> {
+        if idx == LRU_NONE || idx >= self.entries.len() {
+            return None;
+        }
+        let prev_entry = core::mem::replace(
+            &mut self.entries[idx],
+            LruEntry::Vacant {
+                next_free: self.free_head,
+            },
+        );
+        let LruEntry::Occupied { id, prev, next } = prev_entry else {
+            self.entries[idx] = prev_entry;
+            return None;
+        };
+        self.free_head = idx;
+
+        if prev != LRU_NONE {
+            if let LruEntry::Occupied { next: pn, .. } = &mut self.entries[prev] {
+                *pn = next;
+            }
+        } else {
+            self.head = next;
+        }
+        if next != LRU_NONE {
+            if let LruEntry::Occupied { prev: np, .. } = &mut self.entries[next] {
+                *np = prev;
+            }
+        } else {
+            self.tail = prev;
+        }
+        self.len -= 1;
+        Some(id)
+    }
+
+    fn evict_oldest_except(&mut self, protect: &Id) -> Option<Id>
+    where
+        Id: PartialEq,
+    {
+        let mut cursor = self.head;
+        while cursor != LRU_NONE {
+            match &self.entries[cursor] {
+                LruEntry::Occupied { id, next, .. } => {
+                    if id != protect {
+                        return self.remove(cursor);
+                    }
+                    cursor = *next;
+                }
+                LruEntry::Vacant { .. } => break,
+            }
+        }
+        None
+    }
+}
+
+type ActiveDirectory<Id, M> = Arc<RwLock<BTreeMap<Id, ActorRef<M>>>>;
+
 enum EntitySlot<M> {
     Active {
         addr: ActorRef<M>,
-        last_access: u64,
+        lru_node: usize,
     },
     Passivating {
         pending: VecDeque<(M, Option<TraceContext>)>,
@@ -133,8 +303,11 @@ where
     panic_policy: PanicPolicy,
     factory: F,
     entities: BTreeMap<Id, EntitySlot<A::Msg>>,
-    lru_clock: u64,
-    lru_order: BTreeMap<u64, Id>,
+    lru: LruList<Id>,
+    /// Direct active-entity route table populated when `max_entities` is unbounded so
+    /// warm cross-shard tells/asks bypass the coordinator actor completely while falling
+    /// back safely to the coordinator on passivation/exit.
+    active_routes: Option<ActiveDirectory<Id, A::Msg>>,
     closing: bool,
     shutdown_waiters: Vec<ReplyTo<()>>,
 }
@@ -146,19 +319,42 @@ where
     A::Msg: Send,
     F: Fn(&Id) -> A + 'static,
 {
-    fn next_lru_tick(&mut self) -> u64 {
-        self.lru_clock = self.lru_clock.wrapping_add(1).max(1);
-        self.lru_clock
+    #[inline]
+    fn touch_active_slot(&mut self, lru_node: usize) {
+        if lru_node != LRU_NONE {
+            self.lru.touch(lru_node);
+        }
     }
 
-    fn touch_active(&mut self, id: &Id) {
-        if let Some(EntitySlot::Active { last_access, .. }) = self.entities.get_mut(id) {
-            let old = *last_access;
-            self.lru_order.remove(&old);
-            self.lru_clock = self.lru_clock.wrapping_add(1).max(1);
-            let tick = self.lru_clock;
-            *last_access = tick;
-            self.lru_order.insert(tick, id.clone());
+    #[inline]
+    fn publish_active_route(&self, id: Id, addr: ActorRef<A::Msg>) {
+        if !self.closing
+            && let Some(routes) = &self.active_routes
+        {
+            routes
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(id, addr);
+        }
+    }
+
+    #[inline]
+    fn remove_active_route(&self, id: &Id) {
+        if let Some(routes) = &self.active_routes {
+            routes
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(id);
+        }
+    }
+
+    #[inline]
+    fn clear_active_routes(&self) {
+        if let Some(routes) = &self.active_routes {
+            routes
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
         }
     }
 
@@ -167,16 +363,11 @@ where
             return Vec::new();
         };
         let mut victims = Vec::new();
-        while self.lru_order.len() > cap {
-            let victim_pair = self
-                .lru_order
-                .iter()
-                .find(|(_, candidate)| *candidate != protect)
-                .map(|(&tick, id)| (tick, id.clone()));
-            let Some((tick, victim_id)) = victim_pair else {
+        while self.lru.len() > cap {
+            let Some(victim_id) = self.lru.evict_oldest_except(protect) else {
                 break;
             };
-            self.lru_order.remove(&tick);
+            self.remove_active_route(&victim_id);
             if let Some(slot @ EntitySlot::Active { .. }) = self.entities.get_mut(&victim_id) {
                 let prev = core::mem::replace(
                     slot,
@@ -209,6 +400,7 @@ fn spawn_shared_entity_locked<Id, A, F>(
     state: &mut ShardHostState<Id, A, F>,
     entity_id: Id,
     mut prefill: VecDeque<(A::Msg, Option<TraceContext>)>,
+    publish_route_now: bool,
 ) -> (ActorRef<A::Msg>, Vec<ActorRef<A::Msg>>)
 where
     Id: Ord + Clone + Send + 'static,
@@ -229,15 +421,21 @@ where
         let _ = addr.try_tell_traced(msg, trace);
     }
 
-    let tick = state.next_lru_tick();
-    state.lru_order.insert(tick, entity_id.clone());
+    let lru_node = if state.config.effective_max_entities().is_some() {
+        state.lru.push_back(entity_id.clone())
+    } else {
+        LRU_NONE
+    };
     state.entities.insert(
         entity_id.clone(),
         EntitySlot::Active {
             addr: addr.clone(),
-            last_access: tick,
+            lru_node,
         },
     );
+    if publish_route_now {
+        state.publish_active_route(entity_id.clone(), addr.clone());
+    }
     let victims = state.collect_lru_evictions(&entity_id);
 
     let actor_config = ActorConfig {
@@ -284,6 +482,7 @@ where
                         &mut state,
                         id_for_exit.clone(),
                         pending,
+                        true,
                     );
                     (waiters, Vec::new(), VecDeque::new(), victims)
                 }
@@ -291,8 +490,11 @@ where
                     let sw = state.notify_shutdown_if_empty();
                     (waiters, sw, pending, Vec::new())
                 }
-                Some(EntitySlot::Active { last_access, .. }) => {
-                    state.lru_order.remove(&last_access);
+                Some(EntitySlot::Active { lru_node, .. }) => {
+                    state.remove_active_route(&id_for_exit);
+                    if lru_node != LRU_NONE {
+                        state.lru.remove(lru_node);
+                    }
                     let sw = state.notify_shutdown_if_empty();
                     (Vec::new(), sw, VecDeque::new(), Vec::new())
                 }
@@ -360,8 +562,11 @@ where
                     },
                 );
                 match prev {
-                    EntitySlot::Active { addr, last_access } => {
-                        state.lru_order.remove(&last_access);
+                    EntitySlot::Active { addr, lru_node } => {
+                        state.remove_active_route(id);
+                        if lru_node != LRU_NONE {
+                            state.lru.remove(lru_node);
+                        }
                         Some(addr)
                     }
                     EntitySlot::Passivating { .. } => None,
@@ -400,9 +605,14 @@ where
         let trace = ctx.trace_context();
         match cmd {
             ShardCommand::Deliver { id, msg, reply } => {
-                enum Step<M> {
+                enum Step<Id, M> {
                     Reply(DeliverOutcome<M>),
-                    TrySend(ActorRef<M>, M, Vec<ActorRef<M>>),
+                    TrySend {
+                        addr: ActorRef<M>,
+                        msg: M,
+                        victims: Vec<ActorRef<M>>,
+                        publish_id: Option<Id>,
+                    },
                 }
 
                 let step = {
@@ -412,10 +622,16 @@ where
                     } else {
                         let buf_cap = state.config.effective_passivating_buffer();
                         match state.entities.get_mut(&id) {
-                            Some(EntitySlot::Active { addr, .. }) => {
+                            Some(EntitySlot::Active { addr, lru_node }) => {
                                 let addr = addr.clone();
-                                state.touch_active(&id);
-                                Step::TrySend(addr, msg, Vec::new())
+                                let node = *lru_node;
+                                state.touch_active_slot(node);
+                                Step::TrySend {
+                                    addr,
+                                    msg,
+                                    victims: Vec::new(),
+                                    publish_id: None,
+                                }
                             }
                             Some(EntitySlot::Passivating { pending, waiters }) => {
                                 if pending.len() < buf_cap {
@@ -428,13 +644,24 @@ where
                                 }
                             }
                             None => {
+                                let publish_id = if state.active_routes.is_some() {
+                                    Some(id.clone())
+                                } else {
+                                    None
+                                };
                                 let (addr, victims) = spawn_shared_entity_locked(
                                     &self.host,
                                     &mut state,
                                     id,
                                     VecDeque::new(),
+                                    false,
                                 );
-                                Step::TrySend(addr, msg, victims)
+                                Step::TrySend {
+                                    addr,
+                                    msg,
+                                    victims,
+                                    publish_id,
+                                }
                             }
                         }
                     }
@@ -442,28 +669,50 @@ where
 
                 let outcome = match step {
                     Step::Reply(outcome) => outcome,
-                    Step::TrySend(addr, msg, victims) => {
+                    Step::TrySend {
+                        addr,
+                        msg,
+                        victims,
+                        publish_id,
+                    } => {
                         for victim in victims {
                             let _ = victim.passivate();
                         }
-                        match addr.try_tell_traced(msg, trace) {
+                        let outcome = match addr.try_tell_traced(msg, trace) {
                             Ok(()) => DeliverOutcome::Delivered,
                             Err(TrySendError::Full(msg)) => {
-                                DeliverOutcome::RetryDirect { addr, msg }
+                                DeliverOutcome::RetryDirect {
+                                    addr: addr.clone(),
+                                    msg,
+                                }
                             }
                             Err(TrySendError::Closed(msg)) => DeliverOutcome::RetryCoordinator(msg),
                             Err(TrySendError::Unavailable) => {
                                 unreachable!("local shard entity ref never returns Unavailable")
                             }
+                        };
+                        if let Some(pid) = publish_id
+                            && !matches!(
+                                outcome,
+                                DeliverOutcome::Closed(_) | DeliverOutcome::RetryCoordinator(_)
+                            )
+                        {
+                            self.host.borrow().publish_active_route(pid, addr);
                         }
+                        outcome
                     }
                 };
                 let _ = reply.send(outcome);
             }
             ShardCommand::TryDeliver { id, msg, reply } => {
-                enum Step<M> {
+                enum Step<Id, M> {
                     Done(Result<(), ShardError<M>>),
-                    TrySend(ActorRef<M>, M, Vec<ActorRef<M>>),
+                    TrySend {
+                        addr: ActorRef<M>,
+                        msg: M,
+                        victims: Vec<ActorRef<M>>,
+                        publish_id: Option<Id>,
+                    },
                 }
 
                 let step = {
@@ -473,10 +722,16 @@ where
                     } else {
                         let buf_cap = state.config.effective_passivating_buffer();
                         match state.entities.get_mut(&id) {
-                            Some(EntitySlot::Active { addr, .. }) => {
+                            Some(EntitySlot::Active { addr, lru_node }) => {
                                 let addr = addr.clone();
-                                state.touch_active(&id);
-                                Step::TrySend(addr, msg, Vec::new())
+                                let node = *lru_node;
+                                state.touch_active_slot(node);
+                                Step::TrySend {
+                                    addr,
+                                    msg,
+                                    victims: Vec::new(),
+                                    publish_id: None,
+                                }
                             }
                             Some(EntitySlot::Passivating { pending, .. }) => {
                                 if pending.len() < buf_cap {
@@ -487,13 +742,24 @@ where
                                 }
                             }
                             None => {
+                                let publish_id = if state.active_routes.is_some() {
+                                    Some(id.clone())
+                                } else {
+                                    None
+                                };
                                 let (addr, victims) = spawn_shared_entity_locked(
                                     &self.host,
                                     &mut state,
                                     id,
                                     VecDeque::new(),
+                                    false,
                                 );
-                                Step::TrySend(addr, msg, victims)
+                                Step::TrySend {
+                                    addr,
+                                    msg,
+                                    victims,
+                                    publish_id,
+                                }
                             }
                         }
                     }
@@ -501,16 +767,27 @@ where
 
                 let res = match step {
                     Step::Done(res) => res,
-                    Step::TrySend(addr, msg, victims) => {
+                    Step::TrySend {
+                        addr,
+                        msg,
+                        victims,
+                        publish_id,
+                    } => {
                         for victim in victims {
                             let _ = victim.passivate();
                         }
-                        match addr.try_tell_traced(msg, trace) {
+                        let res = match addr.try_tell_traced(msg, trace) {
                             Ok(()) => Ok(()),
                             Err(TrySendError::Full(m)) => Err(ShardError::Full(m)),
                             Err(TrySendError::Closed(m)) => Err(ShardError::Closed(m)),
                             Err(TrySendError::Unavailable) => Err(ShardError::Unavailable),
+                        };
+                        if let Some(pid) = publish_id
+                            && !matches!(res, Err(ShardError::Closed(_)))
+                        {
+                            self.host.borrow().publish_active_route(pid, addr);
                         }
+                        res
                     }
                 };
                 let _ = reply.send(res);
@@ -522,9 +799,10 @@ where
                         (Err(ShardError::Closed(())), Vec::new())
                     } else {
                         match state.entities.get(&id) {
-                            Some(EntitySlot::Active { addr, .. }) => {
+                            Some(EntitySlot::Active { addr, lru_node }) => {
                                 let addr = addr.clone();
-                                state.touch_active(&id);
+                                let node = *lru_node;
+                                state.touch_active_slot(node);
                                 (Ok(addr), Vec::new())
                             }
                             Some(EntitySlot::Passivating { .. }) => {
@@ -536,6 +814,7 @@ where
                                     &mut state,
                                     id,
                                     VecDeque::new(),
+                                    true,
                                 );
                                 (Ok(addr), victims)
                             }
@@ -562,9 +841,10 @@ where
                         (Err(ExitReason::Normal), Vec::new())
                     } else {
                         match state.entities.get(&id) {
-                            Some(EntitySlot::Active { addr, .. }) => {
+                            Some(EntitySlot::Active { addr, lru_node }) => {
                                 let addr = addr.clone();
-                                state.touch_active(&id);
+                                let node = *lru_node;
+                                state.touch_active_slot(node);
                                 (Ok(addr), Vec::new())
                             }
                             Some(EntitySlot::Passivating { .. }) => {
@@ -576,6 +856,7 @@ where
                                     &mut state,
                                     id,
                                     VecDeque::new(),
+                                    true,
                                 );
                                 (Ok(addr), victims)
                             }
@@ -603,6 +884,7 @@ where
                 let (addrs, waiters, dropped_pending, immediate_reply) = {
                     let mut state = self.host.borrow_mut();
                     state.closing = true;
+                    state.clear_active_routes();
                     let mut addrs = Vec::new();
                     let mut waiters = Vec::new();
                     let mut dropped_pending = Vec::new();
@@ -618,7 +900,7 @@ where
                             }
                         }
                     }
-                    state.lru_order.clear();
+                    state.lru.clear();
                     if state.entities.is_empty() {
                         (addrs, waiters, dropped_pending, Some(reply))
                     } else {
@@ -646,6 +928,7 @@ where
 pub struct ShardEndpoint<Id, M> {
     shard: ShardId,
     coord: ActorRef<ShardCommand<Id, M>>,
+    active_routes: Option<ActiveDirectory<Id, M>>,
 }
 
 impl<Id, M> Clone for ShardEndpoint<Id, M> {
@@ -654,6 +937,7 @@ impl<Id, M> Clone for ShardEndpoint<Id, M> {
         Self {
             shard: self.shard,
             coord: self.coord.clone(),
+            active_routes: self.active_routes.clone(),
         }
     }
 }
@@ -692,14 +976,20 @@ where
     A::Msg: Send,
     F: Fn(&Id) -> A + 'static,
 {
+    let active_routes = if config.effective_max_entities().is_none() {
+        Some(Arc::new(RwLock::new(BTreeMap::new())))
+    } else {
+        None
+    };
+
     let host = Rc::new(RefCell::new(ShardHostState {
         system: system.clone(),
         config,
         panic_policy,
         factory,
         entities: BTreeMap::new(),
-        lru_clock: 0,
-        lru_order: BTreeMap::new(),
+        lru: LruList::new(),
+        active_routes: active_routes.clone(),
         closing: false,
         shutdown_waiters: Vec::new(),
     }));
@@ -711,6 +1001,7 @@ where
             let (addrs, waiters, dropped_pending) = {
                 let mut state = host_for_stop.borrow_mut();
                 state.closing = true;
+                state.clear_active_routes();
                 let mut addrs = Vec::new();
                 let mut waiters = Vec::new();
                 let mut dropped_pending = Vec::new();
@@ -726,7 +1017,7 @@ where
                         }
                     }
                 }
-                state.lru_order.clear();
+                state.lru.clear();
                 (addrs, waiters, dropped_pending)
             };
             drop(dropped_pending);
@@ -741,6 +1032,7 @@ where
             let (addrs, waiters, dropped_pending) = {
                 let mut state = host_for_kill.borrow_mut();
                 state.closing = true;
+                state.clear_active_routes();
                 let mut addrs = Vec::new();
                 let mut waiters = Vec::new();
                 let mut dropped_pending = Vec::new();
@@ -756,6 +1048,7 @@ where
                         }
                     }
                 }
+                state.lru.clear();
                 (addrs, waiters, dropped_pending)
             };
             drop(dropped_pending);
@@ -835,13 +1128,19 @@ where
     ShardEndpoint {
         shard: system.shard(),
         coord,
+        active_routes,
     }
+}
+
+struct DirectShardSlot<Id, M> {
+    coord: ActorRef<ShardCommand<Id, M>>,
+    active_routes: Option<ActiveDirectory<Id, M>>,
 }
 
 /// In-process cross-core [`ShardTransport`] using non-blocking coordinator dispatch
 /// with direct [`ActorRef`] backpressure handoff (zero head-of-line blocking).
 pub struct DirectShardTransport<Id, M> {
-    shards: Arc<[ActorRef<ShardCommand<Id, M>>]>,
+    shards: Arc<[DirectShardSlot<Id, M>]>,
 }
 
 impl<Id, M> Clone for DirectShardTransport<Id, M> {
@@ -879,16 +1178,25 @@ impl<Id, M> DirectShardTransport<Id, M> {
                 "shard endpoints must cover 0..N contiguously"
             );
         }
-        let coords: Vec<_> = endpoints.into_iter().map(|e| e.coord).collect();
+        let slots: Vec<_> = endpoints
+            .into_iter()
+            .map(|e| DirectShardSlot {
+                coord: e.coord,
+                active_routes: e.active_routes,
+            })
+            .collect();
         Self {
-            shards: Arc::from(coords),
+            shards: Arc::from(slots),
         }
     }
 
     #[cfg(feature = "cluster")]
     pub(crate) fn single_endpoint(endpoint: ShardEndpoint<Id, M>) -> Self {
         Self {
-            shards: Arc::from([endpoint.coord]),
+            shards: Arc::from([DirectShardSlot {
+                coord: endpoint.coord,
+                active_routes: endpoint.active_routes,
+            }]),
         }
     }
 
@@ -917,8 +1225,14 @@ impl<Id, M> DirectShardTransport<Id, M> {
         }
     }
 
-    fn shard_coord(&self, shard: ShardId) -> Option<&ActorRef<ShardCommand<Id, M>>> {
+    #[inline]
+    fn shard_slot(&self, shard: ShardId) -> Option<&DirectShardSlot<Id, M>> {
         self.shards.get(shard.as_usize())
+    }
+
+    #[inline]
+    fn shard_coord(&self, shard: ShardId) -> Option<&ActorRef<ShardCommand<Id, M>>> {
+        self.shards.get(shard.as_usize()).map(|slot| &slot.coord)
     }
 }
 
@@ -938,7 +1252,7 @@ where
         entity_id: Id,
         mut msg: M,
     ) -> Result<(), ShardError<M>> {
-        let Some(coord) = self.shard_coord(shard) else {
+        let Some(slot) = self.shard_slot(shard) else {
             return Err(ShardError::InvalidShard {
                 shard,
                 num_shards: self.shards.len(),
@@ -946,6 +1260,30 @@ where
             });
         };
 
+        if let Some(routes) = &slot.active_routes {
+            let cached_addr = {
+                let guard = routes.read().unwrap_or_else(|e| e.into_inner());
+                guard.get(&entity_id).cloned()
+            };
+            if let Some(addr) = cached_addr {
+                match addr.try_tell(msg) {
+                    Ok(()) => return Ok(()),
+                    Err(TrySendError::Full(m)) => match addr.tell(m).await {
+                        Ok(()) => return Ok(()),
+                        Err(SendError::Closed(m)) => {
+                            msg = m;
+                        }
+                        Err(SendError::Unavailable) => return Err(ShardError::Unavailable),
+                    },
+                    Err(TrySendError::Closed(m)) => {
+                        msg = m;
+                    }
+                    Err(TrySendError::Unavailable) => return Err(ShardError::Unavailable),
+                }
+            }
+        }
+
+        let coord = &slot.coord;
         let mut retries = 0u8;
         loop {
             let (reply, rx) = ReplyTo::channel();
@@ -999,9 +1337,9 @@ where
         &self,
         shard: ShardId,
         entity_id: Id,
-        msg: M,
+        mut msg: M,
     ) -> Result<(), ShardError<M>> {
-        let Some(coord) = self.shard_coord(shard) else {
+        let Some(slot) = self.shard_slot(shard) else {
             return Err(ShardError::InvalidShard {
                 shard,
                 num_shards: self.shards.len(),
@@ -1009,6 +1347,24 @@ where
             });
         };
 
+        if let Some(routes) = &slot.active_routes {
+            let cached_addr = {
+                let guard = routes.read().unwrap_or_else(|e| e.into_inner());
+                guard.get(&entity_id).cloned()
+            };
+            if let Some(addr) = cached_addr {
+                match addr.try_tell(msg) {
+                    Ok(()) => return Ok(()),
+                    Err(TrySendError::Full(m)) => return Err(ShardError::Full(m)),
+                    Err(TrySendError::Closed(m)) => {
+                        msg = m;
+                    }
+                    Err(TrySendError::Unavailable) => return Err(ShardError::Unavailable),
+                }
+            }
+        }
+
+        let coord = &slot.coord;
         let (reply, rx) = ReplyTo::channel();
         if let Err(err) = coord
             .tell(ShardCommand::TryDeliver {
@@ -1037,7 +1393,7 @@ where
         shard: ShardId,
         entity_id: Id,
     ) -> Result<ActorRef<M>, ShardError<()>> {
-        let Some(coord) = self.shard_coord(shard) else {
+        let Some(slot) = self.shard_slot(shard) else {
             return Err(ShardError::InvalidShard {
                 shard,
                 num_shards: self.shards.len(),
@@ -1045,7 +1401,20 @@ where
             });
         };
 
-        match coord
+        if let Some(routes) = &slot.active_routes {
+            let cached_addr = {
+                let guard = routes.read().unwrap_or_else(|e| e.into_inner());
+                guard.get(&entity_id).cloned()
+            };
+            if let Some(addr) = cached_addr
+                && !addr.is_closed()
+            {
+                return Ok(addr);
+            }
+        }
+
+        match slot
+            .coord
             .ask(|reply| ShardCommand::Resolve {
                 id: entity_id,
                 reply,
@@ -1058,14 +1427,20 @@ where
     }
 
     fn passivate_entity(&self, shard: ShardId, entity_id: Id) -> Result<(), ShardError<()>> {
-        let Some(coord) = self.shard_coord(shard) else {
+        let Some(slot) = self.shard_slot(shard) else {
             return Err(ShardError::InvalidShard {
                 shard,
                 num_shards: self.shards.len(),
                 msg: (),
             });
         };
-        coord
+        if let Some(routes) = &slot.active_routes {
+            routes
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&entity_id);
+        }
+        slot.coord
             .try_tell(ShardCommand::Passivate { id: entity_id })
             .map_err(|err| match err {
                 TrySendError::Full(_) => ShardError::Full(()),

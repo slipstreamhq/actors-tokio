@@ -24,7 +24,7 @@ tls        = ["cluster", "dep:tokio-rustls", "dep:rustls", "dep:rustls-pki-types
 tracing    = ["actor-core/tracing", "dep:tracing"]
 
 [dependencies]
-actor-core        = { version = "0.2.0", features = ["std"] }
+actor-core        = { version = "0.2.1", features = ["std"] }
 actor-core-macros = { version = "0.2.0", optional = true }
 axum              = { version = "0.8", default-features = false, features = ["json", "query"], optional = true }
 http              = { version = "1", optional = true }
@@ -42,6 +42,7 @@ tower-service     = { version = "0.3", optional = true }
 tracing           = { version = "0.1", optional = true }
 
 [dev-dependencies]
+criterion        = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
 http-body-util   = "0.1"
 rcgen            = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
 rustls           = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
@@ -53,6 +54,11 @@ tower            = { version = "0.5", default-features = false, features = ["uti
 
 [target.'cfg(loom)'.dependencies]
 loom = { version = "0.7", features = ["futures"] }
+
+[[bench]]
+name              = "adapter_bench"
+harness           = false
+required-features = ["stream"]
 
 [[test]]
 name              = "cluster_integration"
