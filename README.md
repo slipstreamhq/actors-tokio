@@ -13,6 +13,7 @@ Strongly-typed, thread-per-core (`!Send` friendly) actor framework for Tokio `Lo
 - **Discovery, PubSub, pools, and state handover:** Cross-shard `Receptionist`, `GroupRouter` (`RoundRobin`, `Broadcast`, `ConsistentHash`), `EventBus`, dynamically resizable `PoolRouter`, zero-atomic `PersistentTerm` / `LocalTermReader`, `SharedHeirSlot`, `BlockingFnActor` / `pipe_blocking` (over `tokio::task::spawn_blocking`), and `TestProbe<M>`.
 - **Opt-in multi-node clustering (`cluster` & `tls` features):** Masterless peer-to-peer Tokio TCP (and optional TLS 1.3 / mTLS via `rustls` + `tokio-rustls`) `ClusterNode` with reactor-affine Shard 0 to Shard K stream handoff, `ClusteredShardRegion`, SWIM gossip + Phi-accrual failure detection + quarantine + `DnsSeedDiscovery`, symmetric Raft topology + `BootstrapConfig` dynamic cluster formation + `SbrPolicy::QuorumKeepMajority`, Raft lease-fenced `ClusterSingleton`, peer-to-peer `LocalWalTabletTransfer`, AP Delta-State CRDTs (`GCounter`, `PNCounter`, `LWWRegister`, `ORSet`, `LWWMap`), direct remote actors with remote watch/link, cluster `Receptionist` / `ClusterGroupRouter`, and cluster `EventBus`.
 - **Opt-in pull-backpressured streaming (`stream` feature):** `LocalActorSystem` and `ShardedSystem` pipelines (`Producer -> Processor / MapAsync / EventTimeWindow -> BatchSink`), fused `StreamSource` DSL (`TokioSourceExt`), `SharedSourceQueue`, and `SharedKillSwitch`.
+- **Opt-in Axum / Hyper HTTP ingress (`http` feature):** `ActorTraceLayer` and `ExtractedTrace` for W3C `traceparent` propagation across work-stealing Tokio workers into local and clustered actors, `observability_router` and `ActorRouterExt` exposing `/healthz`, Raft/drain-aware `/readyz`, Prometheus `/metrics` with drop-safe `IngressMetricsLayer`, and plain-text/JSON `/observer`, JSON route helpers (`actor_ask_json`, `actor_tell_json`, `region_get_json`, `region_post_json`), canonical `ActorHttpError` status mappings, and `ActorHttpServer` graceful shutdown.
 
 ## Quick Example
 
@@ -81,6 +82,7 @@ async fn main() {
 ## Features
 
 - `cluster`: multi-node Tokio TCP clustering (`ClusterNode`, `ClusteredShardRegion`, SWIM + Phi-accrual, symmetric Raft + `BootstrapConfig`, `ClusterSingleton`, `LocalWalTabletTransfer`, AP CRDTs, direct remote actors, cluster `Receptionist` and `EventBus`).
+- `http`: thin Axum / Hyper HTTP ingress and observability (`ActorTraceLayer`, `ExtractedTrace`, `/healthz`, `/readyz`, `/metrics`, `/observer`, `ActorRouterExt`, `ActorHttpError`, `ActorHttpServer`).
 - `tls`: enables `cluster` plus TLS 1.3 / mTLS peer transport over `rustls` and `tokio-rustls` (`TlsTransportConfig`, `TokioTlsStream`, ALPN, slowloris `handshake_timeout`, and Shard 0 to Shard K handoff).
 - `macros`: enables `#[actor_protocol]` to generate message enums, `Actor` dispatch, typed handle/region client traits, and optional `RemoteCodec` implementations.
 - `stream`: pull-backpressured streaming stages, fused DSL, event-time windows, `SharedSourceQueue`, `SharedKillSwitch`.

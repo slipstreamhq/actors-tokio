@@ -23,6 +23,8 @@
 pub mod actor_ref;
 pub mod blocking;
 pub mod context;
+#[cfg(all(feature = "http", not(loom)))]
+pub mod http;
 pub mod persistence;
 pub mod persistent_term;
 pub mod pool;
@@ -94,6 +96,16 @@ pub use crate::remote::{
 pub use crate::tls::{DEFAULT_CLUSTER_ALPN, TlsConfigError, TlsTransportConfig};
 #[cfg(all(feature = "tls", not(loom)))]
 pub use crate::tls::{TokioTlsReadHalf, TokioTlsStream, TokioTlsWriteHalf};
+
+#[cfg(all(feature = "http", not(loom)))]
+pub use crate::http::{
+    ActorHttpError, ActorHttpServer, ActorHttpServerHandle, ActorObservabilityConfig,
+    ActorRouterExt, ActorTraceLayer, ActorTraceService, ExtraMetricsFn, ExtractedTrace,
+    IngressMetrics, IngressMetricsLayer, IngressMetricsService, IntoHttpError,
+    PROMETHEUS_CONTENT_TYPE, ReadinessCheckFn, ReadinessState, TRACEPARENT_HEADER,
+    extract_or_new_trace_context, fresh_trace_context, inject_traceparent_header,
+    observability_router,
+};
 
 pub use actor_core::{
     Actor, ActorConfig, ActorContext, ActorId, ActorIdGenerator, ActorMailboxEntry, ActorRuntime,
@@ -298,4 +310,14 @@ pub mod prelude {
     pub use crate::{DEFAULT_CLUSTER_ALPN, TlsConfigError, TlsTransportConfig};
     #[cfg(all(feature = "tls", not(loom)))]
     pub use crate::{TokioTlsReadHalf, TokioTlsStream, TokioTlsWriteHalf};
+
+    #[cfg(all(feature = "http", not(loom)))]
+    pub use crate::{
+        ActorHttpError, ActorHttpServer, ActorHttpServerHandle, ActorObservabilityConfig,
+        ActorRouterExt, ActorTraceLayer, ActorTraceService, ExtraMetricsFn, ExtractedTrace,
+        IngressMetrics, IngressMetricsLayer, IngressMetricsService, IntoHttpError,
+        PROMETHEUS_CONTENT_TYPE, ReadinessCheckFn, ReadinessState, TRACEPARENT_HEADER,
+        extract_or_new_trace_context, fresh_trace_context, inject_traceparent_header,
+        observability_router,
+    };
 }

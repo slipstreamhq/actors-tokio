@@ -35,7 +35,9 @@ jobs:
           cargo clippy --all-targets -- -D warnings
           cargo clippy --all-targets --features macros -- -D warnings
           cargo clippy --all-targets --features stream -- -D warnings
+          cargo clippy --all-targets --features http -- -D warnings
           cargo clippy --all-targets --features cluster -- -D warnings
+          cargo clippy --all-targets --features cluster,http -- -D warnings
           cargo clippy --all-targets --features cluster,tls -- -D warnings
           cargo clippy --all-targets --features postcard,serde-json,tracing -- -D warnings
           cargo clippy --all-targets --all-features -- -D warnings

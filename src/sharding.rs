@@ -43,7 +43,7 @@ pub trait ShardTransport<Id, M>: Clone + Send + Sync + 'static {
         shard: ShardId,
         entity_id: Id,
         msg: M,
-    ) -> impl Future<Output = Result<(), ShardError<M>>>;
+    ) -> impl Future<Output = Result<(), ShardError<M>>> + Send;
 
     /// Non-blockingly attempts to deliver `msg` to `entity_id` on `shard`.
     fn try_send_to_shard(
@@ -51,23 +51,26 @@ pub trait ShardTransport<Id, M>: Clone + Send + Sync + 'static {
         shard: ShardId,
         entity_id: Id,
         msg: M,
-    ) -> impl Future<Output = Result<(), ShardError<M>>>;
+    ) -> impl Future<Output = Result<(), ShardError<M>>> + Send;
 
     /// Resolves (and lazily activates) a direct [`ActorRef<M>`] for `entity_id` on `shard`.
     fn resolve_entity(
         &self,
         shard: ShardId,
         entity_id: Id,
-    ) -> impl Future<Output = Result<ActorRef<M>, ShardError<()>>>;
+    ) -> impl Future<Output = Result<ActorRef<M>, ShardError<()>>> + Send;
 
     /// Requests idle passivation for `entity_id` on `shard`.
     fn passivate_entity(&self, shard: ShardId, entity_id: Id) -> Result<(), ShardError<()>>;
 
     /// Queries how many entities are currently tracked on `shard`.
-    fn shard_entity_count(&self, shard: ShardId) -> impl Future<Output = Result<usize, AskError>>;
+    fn shard_entity_count(
+        &self,
+        shard: ShardId,
+    ) -> impl Future<Output = Result<usize, AskError>> + Send;
 
     /// Gracefully shuts down all entities on `shard`.
-    fn shutdown_shard(&self, shard: ShardId) -> impl Future<Output = ()>;
+    fn shutdown_shard(&self, shard: ShardId) -> impl Future<Output = ()> + Send;
 }
 
 enum DeliverOutcome<M> {

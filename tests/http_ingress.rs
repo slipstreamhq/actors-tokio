@@ -1,0 +1,854 @@
+//! Integration and adversarial tests for `actors_tokio::http` (Axum ingress,
+//! W3C `traceparent` propagation, `/healthz`, `/readyz`, `/metrics`, `/observer`,
+//! cancellation/drop safety, and optional cluster/Raft readiness).
+
+use std::{
+    convert::Infallible,
+    net::SocketAddr,
+    pin::pin,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    task::{Context, Poll, Waker},
+    time::Duration,
+};
+
+use actors_tokio::{
+    Actor, ActorConfig, ActorContext, ActorHttpError, ActorHttpServer, ActorObservabilityConfig,
+    ActorRouterExt, ActorTraceLayer, AskError, CodecError, EntityConfig, ExtractedTrace,
+    IngressMetrics, IngressMetricsLayer, IntoHttpError, MailboxConfig, PROMETHEUS_CONTENT_TYPE,
+    ReadinessState, ReplyTo, SendError, ShardedSystem, TRACEPARENT_HEADER, TraceContext,
+    TrySendError, current_trace_context, extract_or_new_trace_context,
+    http::{
+        axum::{Router, body::Body, routing::get},
+        http_types::{HeaderMap, HeaderValue, Method, Request, StatusCode, header},
+    },
+    observability_router,
+};
+use http_body_util::BodyExt;
+use serde::{Deserialize, Serialize};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpStream,
+    sync::Notify,
+};
+use tower::ServiceExt;
+use tower_service::Service;
+
+enum WalletMsg {
+    Credit {
+        amount: i64,
+        reply: ReplyTo<WalletResp>,
+    },
+    Get {
+        reply: ReplyTo<WalletResp>,
+    },
+    Slow {
+        delay: Duration,
+        reply: ReplyTo<WalletResp>,
+    },
+    Notify {
+        amount: i64,
+    },
+    Stop,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct CreditReq {
+    amount: i64,
+}
+
+#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
+struct WalletResp {
+    balance: i64,
+    traceparent: Option<String>,
+}
+
+struct WalletActor {
+    balance: i64,
+}
+
+impl Actor for WalletActor {
+    type Msg = WalletMsg;
+    type Error = Infallible;
+
+    async fn handle(
+        &mut self,
+        msg: WalletMsg,
+        ctx: &mut ActorContext<Self>,
+    ) -> Result<(), Infallible> {
+        let traceparent = ctx.trace_context().map(|t| t.to_traceparent());
+        match msg {
+            WalletMsg::Credit { amount, reply } => {
+                self.balance += amount;
+                let _ = reply.send(WalletResp {
+                    balance: self.balance,
+                    traceparent,
+                });
+            }
+            WalletMsg::Get { reply } => {
+                let _ = reply.send(WalletResp {
+                    balance: self.balance,
+                    traceparent,
+                });
+            }
+            WalletMsg::Slow { delay, reply } => {
+                tokio::time::sleep(delay).await;
+                let _ = reply.send(WalletResp {
+                    balance: self.balance,
+                    traceparent,
+                });
+            }
+            WalletMsg::Notify { amount } => {
+                self.balance += amount;
+            }
+            WalletMsg::Stop => {
+                ctx.stop();
+            }
+        }
+        Ok(())
+    }
+}
+
+async fn body_text(resp: actors_tokio::http::axum::response::Response) -> String {
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    String::from_utf8(bytes.to_vec()).unwrap()
+}
+
+#[tokio::test]
+async fn healthz_readyz_drain_and_custom_readiness_predicate() {
+    let ready_flag = Arc::new(AtomicBool::new(true));
+    let flag_clone = Arc::clone(&ready_flag);
+
+    let cfg = ActorObservabilityConfig::new().with_readiness_check(move || {
+        if flag_clone.load(Ordering::Acquire) {
+            Ok(())
+        } else {
+            Err(String::from("dependency down"))
+        }
+    });
+    let readiness = cfg.readiness();
+    let app = Router::new().with_actor_observability(cfg);
+
+    let resp = app
+        .clone()
+        .oneshot(Request::get("/healthz").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(body_text(resp).await, "ok\n");
+
+    let resp = app
+        .clone()
+        .oneshot(Request::get("/readyz").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(body_text(resp).await, "ready\n");
+
+    ready_flag.store(false, Ordering::Release);
+    let resp = app
+        .clone()
+        .oneshot(Request::get("/readyz").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body_text(resp).await, "dependency down\n");
+
+    ready_flag.store(true, Ordering::Release);
+    readiness.set_draining();
+    let resp = app
+        .clone()
+        .oneshot(Request::get("/readyz").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body_text(resp).await, "draining\n");
+
+    let resp = app
+        .clone()
+        .oneshot(Request::get("/healthz").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    readiness.set_ready();
+    let resp = app
+        .oneshot(Request::get("/readyz").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn traceparent_extraction_actor_propagation_and_hostile_headers() {
+    // Hostile and malformed headers must never panic and must produce fresh valid root traces.
+    let hostile = [
+        "",
+        "not-a-trace",
+        "ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+        "00-00000000000000000000000000000000-00f067aa0ba902b7-01",
+        "00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01",
+        "00-4BF92F3577B34DA6A3CE929D0E0E4736-00f067aa0ba902b7-01",
+        "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-extra",
+    ];
+    for raw in hostile {
+        let mut headers = HeaderMap::new();
+        headers.insert(TRACEPARENT_HEADER, HeaderValue::from_str(raw).unwrap());
+        let ctx = extract_or_new_trace_context(&headers);
+        assert!(TraceContext::parse_traceparent(&ctx.to_traceparent()).is_ok());
+    }
+    let mut non_utf8 = HeaderMap::new();
+    non_utf8.insert(
+        TRACEPARENT_HEADER,
+        HeaderValue::from_bytes(&[0xff, 0xfe, 0xfd]).unwrap(),
+    );
+    let ctx = extract_or_new_trace_context(&non_utf8);
+    assert!(TraceContext::parse_traceparent(&ctx.to_traceparent()).is_ok());
+
+    // End-to-end W3C traceparent propagation into a sharded actor and back on the HTTP response.
+    let system = ShardedSystem::builder(2)
+        .name("http-trace")
+        .start()
+        .unwrap();
+    let wallet = system
+        .spawn_on_shard(actors_tokio::ShardId(1), || WalletActor { balance: 10 })
+        .await
+        .unwrap();
+
+    let app = Router::new()
+        .route(
+            "/trace-check",
+            get(|ExtractedTrace(extracted): ExtractedTrace| async move {
+                assert_eq!(current_trace_context(), Some(extracted));
+                extracted.to_traceparent()
+            }),
+        )
+        .actor_ask_json(
+            Method::POST,
+            "/wallet/credit",
+            wallet,
+            Duration::from_secs(2),
+            |req: CreditReq, reply| WalletMsg::Credit {
+                amount: req.amount,
+                reply,
+            },
+        )
+        .with_actor_tracing();
+
+    let incoming = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+    let parent = TraceContext::parse_traceparent(incoming).unwrap();
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::get("/trace-check")
+                .header(TRACEPARENT_HEADER, incoming)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let resp_header = resp
+        .headers()
+        .get(TRACEPARENT_HEADER)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let body = body_text(resp).await;
+    assert_eq!(body, resp_header);
+    let child = TraceContext::parse_traceparent(&resp_header).unwrap();
+    assert_eq!(child.trace_id, parent.trace_id);
+    assert_ne!(child.parent_id, parent.parent_id);
+    assert_eq!(child.trace_flags, parent.trace_flags);
+    assert!(current_trace_context().is_none());
+
+    let resp = app
+        .oneshot(
+            Request::post("/wallet/credit")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(TRACEPARENT_HEADER, incoming)
+                .body(Body::from(r#"{"amount":5}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let resp_trace = resp
+        .headers()
+        .get(TRACEPARENT_HEADER)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let wallet_resp: WalletResp = serde_json::from_str(&body_text(resp).await).unwrap();
+    assert_eq!(wallet_resp.balance, 15);
+    assert_eq!(
+        wallet_resp.traceparent.as_deref(),
+        Some(resp_trace.as_str())
+    );
+    let actor_trace =
+        TraceContext::parse_traceparent(wallet_resp.traceparent.as_deref().unwrap()).unwrap();
+    assert_eq!(actor_trace.trace_id, parent.trace_id);
+    assert!(current_trace_context().is_none());
+
+    system.shutdown().await;
+}
+
+#[tokio::test]
+async fn observer_text_json_top_clamping_and_missing_handle() {
+    // Missing observer returns 404 JSON error.
+    let bare = observability_router(ActorObservabilityConfig::new());
+    let resp = bare
+        .oneshot(Request::get("/observer").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+    let system = ShardedSystem::builder(2).name("http-obs").start().unwrap();
+    let _actor = system
+        .spawn_on_shard(actors_tokio::ShardId::LOCAL, || WalletActor { balance: 0 })
+        .await
+        .unwrap();
+
+    let cfg = ActorObservabilityConfig::new()
+        .with_sharded_observer(system.observer_handle())
+        .with_extra_metrics(|| async { String::from("custom_app_gauge 42") });
+    let app = Router::new().with_actor_observability(cfg);
+
+    // Plain text /observer with hostile top=999999999 (clamped safely) and top=0.
+    for uri in ["/observer", "/observer?top=0", "/observer?top=999999999"] {
+        let resp = app
+            .clone()
+            .oneshot(Request::get(uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let text = body_text(resp).await;
+        assert!(
+            text.contains("actors"),
+            "unexpected observer report: {text}"
+        );
+    }
+
+    // JSON /observer via query param and Accept header.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::get("/observer?format=json")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let json: serde_json::Value = serde_json::from_str(&body_text(resp).await).unwrap();
+    assert_eq!(json["shards"].as_u64(), Some(2));
+    assert!(json["active_actors"].as_u64().unwrap_or(0) >= 1);
+    assert!(json["report"].as_str().is_some_and(|s| !s.is_empty()));
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::get("/observer")
+                .header(header::ACCEPT, "application/json")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let json2: serde_json::Value = serde_json::from_str(&body_text(resp).await).unwrap();
+    assert_eq!(json2["shards"].as_u64(), Some(2));
+
+    // Prometheus /metrics includes ingress, actor, and custom extra metrics.
+    let resp = app
+        .oneshot(Request::get("/metrics").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers().get(header::CONTENT_TYPE).unwrap(),
+        PROMETHEUS_CONTENT_TYPE
+    );
+    let metrics_text = body_text(resp).await;
+    assert!(metrics_text.contains("actors_tokio_ingress_requests_total"));
+    assert!(metrics_text.contains("actors_tokio_active_actors"));
+    assert!(metrics_text.contains("custom_app_gauge 42"));
+
+    system.shutdown().await;
+}
+
+#[tokio::test]
+async fn in_flight_metrics_and_trace_context_recover_when_request_dropped_mid_flight() {
+    let gate = Arc::new(Notify::new());
+    let gate_clone = Arc::clone(&gate);
+    let metrics = Arc::new(IngressMetrics::default());
+
+    let mut svc = Router::new()
+        .route(
+            "/hang",
+            get(move || {
+                let gate = Arc::clone(&gate_clone);
+                async move {
+                    assert!(current_trace_context().is_some());
+                    gate.notified().await;
+                    "done"
+                }
+            }),
+        )
+        .layer(IngressMetricsLayer::new(Arc::clone(&metrics)))
+        .layer(ActorTraceLayer);
+
+    assert_eq!(metrics.requests_in_flight.load(Ordering::Acquire), 0);
+    assert!(current_trace_context().is_none());
+
+    let req = Request::get("/hang")
+        .header(
+            TRACEPARENT_HEADER,
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+        )
+        .body(Body::empty())
+        .unwrap();
+
+    {
+        let mut fut = pin!(svc.call(req));
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
+        assert_eq!(
+            metrics.requests_in_flight.load(Ordering::Acquire),
+            1,
+            "in-flight gauge must be 1 while handler is suspended"
+        );
+        assert!(
+            current_trace_context().is_none(),
+            "trace context must be restored on Poll::Pending"
+        );
+        // Drop `fut` mid-flight to simulate client disconnect.
+    }
+
+    assert_eq!(
+        metrics.requests_in_flight.load(Ordering::Acquire),
+        0,
+        "InFlightGuard must decrement requests_in_flight on dropped future"
+    );
+    assert!(current_trace_context().is_none());
+}
+
+#[tokio::test]
+async fn actor_and_region_json_routes_and_error_status_mapping() {
+    // Verify canonical error -> HTTP status mappings directly.
+    assert_eq!(
+        ActorHttpError::from(AskError::TimedOut(Duration::from_millis(5))).status(),
+        StatusCode::GATEWAY_TIMEOUT
+    );
+    assert_eq!(
+        ActorHttpError::from(AskError::Full).status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    assert_eq!(
+        ActorHttpError::from(AskError::Closed).status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(
+        ActorHttpError::from(SendError::Closed(())).status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(
+        ActorHttpError::from(TrySendError::Full(())).status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    assert_eq!(
+        TrySendError::<()>::Unavailable.into_http_error().status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(
+        ActorHttpError::from(CodecError::new("bad payload")).status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    let system = ShardedSystem::builder(2)
+        .name("http-region")
+        .start()
+        .unwrap();
+    let region = system
+        .start_region(EntityConfig::default(), |_id: &u64| WalletActor {
+            balance: 0,
+        })
+        .await
+        .unwrap();
+
+    // Small bounded actor to verify 429 on full mailbox, 504 on timeout, and 503 after stop.
+    let single = system
+        .spawn_on_shard_with(
+            actors_tokio::ShardId::LOCAL,
+            ActorConfig::default().with_mailbox(MailboxConfig::bounded(1)),
+            || WalletActor { balance: 100 },
+        )
+        .await
+        .unwrap();
+
+    let app = Router::new()
+        .region_get_json(
+            "/wallets/{id}",
+            "id",
+            region.clone(),
+            Duration::from_secs(2),
+            |s| s.parse::<u64>().map_err(|e| e.to_string()),
+            |reply| WalletMsg::Get { reply },
+        )
+        .region_post_json(
+            "/wallets/{id}/credit",
+            "id",
+            region,
+            Duration::from_secs(2),
+            |s| s.parse::<u64>().map_err(|e| e.to_string()),
+            |req: CreditReq, reply| WalletMsg::Credit {
+                amount: req.amount,
+                reply,
+            },
+        )
+        .actor_tell_json(
+            Method::POST,
+            "/single/notify",
+            single.clone(),
+            |req: CreditReq| WalletMsg::Notify { amount: req.amount },
+        )
+        .actor_ask_json(
+            Method::POST,
+            "/single/slow",
+            single.clone(),
+            Duration::from_millis(25),
+            |_req: CreditReq, reply| WalletMsg::Slow {
+                delay: Duration::from_millis(200),
+                reply,
+            },
+        )
+        .with_actor_observability(
+            ActorObservabilityConfig::new().with_sharded_observer(system.observer_handle()),
+        );
+
+    // POST credit then GET balance on sharded entity 42.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post("/wallets/42/credit")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"amount":25}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let r: WalletResp = serde_json::from_str(&body_text(resp).await).unwrap();
+    assert_eq!(r.balance, 25);
+
+    let resp = app
+        .clone()
+        .oneshot(Request::get("/wallets/42").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let r: WalletResp = serde_json::from_str(&body_text(resp).await).unwrap();
+    assert_eq!(r.balance, 25);
+
+    // Invalid key -> 400 Bad Request.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::get("/wallets/not-a-num")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+    // Fire-and-forget tell -> 202 Accepted.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post("/single/notify")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"amount":7}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::ACCEPTED);
+
+    // Real full-mailbox 429: occupy the actor in `Slow`, fill its 1-slot bounded queue, then hit `actor_tell_json`.
+    let slow_app = app.clone();
+    let slow_task = tokio::spawn(async move {
+        slow_app
+            .oneshot(
+                Request::post("/single/slow")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"amount":0}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    });
+    // Wait briefly so the actor dequeues `Slow` and begins sleeping.
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    // Fill the single remaining mailbox slot, then assert overflow returns 429.
+    let mut saw_429 = false;
+    for _ in 0..8 {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::post("/single/notify")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"amount":1}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        if resp.status() == StatusCode::TOO_MANY_REQUESTS {
+            saw_429 = true;
+            break;
+        }
+    }
+    assert!(
+        saw_429,
+        "expected 429 Too Many Requests when bounded mailbox is full"
+    );
+
+    // Timeout -> 504 Gateway Timeout on the in-flight slow request.
+    let resp = slow_task.await.unwrap();
+    assert_eq!(resp.status(), StatusCode::GATEWAY_TIMEOUT);
+
+    // Unmatched route -> 404 Not Found with traceparent echoed and http_4xx incremented.
+    let resp = app
+        .clone()
+        .oneshot(Request::get("/does-not-exist").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    assert!(resp.headers().contains_key(TRACEPARENT_HEADER));
+
+    // Stop actor -> subsequent tell returns 503 Service Unavailable.
+    let _ = single.tell(WalletMsg::Stop).await;
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let resp = app
+        .oneshot(
+            Request::post("/single/notify")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"amount":1}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    system.shutdown().await;
+}
+
+async fn raw_http_get(addr: SocketAddr, path: &str, extra_headers: &str) -> String {
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let req = format!(
+        "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n{extra_headers}\r\n"
+    );
+    stream.write_all(req.as_bytes()).await.unwrap();
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf).await.unwrap();
+    String::from_utf8(buf).unwrap()
+}
+
+#[tokio::test]
+async fn live_tcp_server_serves_observability_and_shuts_down_gracefully() {
+    let system = ShardedSystem::builder(2).name("http-tcp").start().unwrap();
+    let cfg = ActorObservabilityConfig::new().with_sharded_observer(system.observer_handle());
+    let app = Router::new().with_actor_observability(cfg.clone());
+
+    let server = ActorHttpServer::bind("127.0.0.1:0".parse().unwrap(), app, &cfg)
+        .await
+        .unwrap();
+    let addr = server.listen_addr();
+
+    let incoming = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+    let resp = raw_http_get(addr, "/healthz", &format!("traceparent: {incoming}\r\n")).await;
+    assert!(resp.starts_with("HTTP/1.1 200 OK"), "resp: {resp}");
+    assert!(resp.contains("4bf92f3577b34da6a3ce929d0e0e4736"));
+    assert!(resp.ends_with("\r\n\r\nok\n"));
+
+    let ready = raw_http_get(addr, "/readyz", "").await;
+    assert!(ready.starts_with("HTTP/1.1 200 OK"), "ready: {ready}");
+
+    let metrics = raw_http_get(addr, "/metrics", "").await;
+    assert!(metrics.starts_with("HTTP/1.1 200 OK"), "metrics: {metrics}");
+    assert!(metrics.contains("actors_tokio_ingress_requests_total"));
+    assert!(metrics.contains("actors_tokio_active_actors"));
+
+    let readiness = server.readiness();
+    server.shutdown(Duration::from_secs(2)).await;
+    assert!(readiness.is_draining());
+
+    system.shutdown().await;
+}
+
+#[cfg(feature = "cluster")]
+#[tokio::test]
+async fn cluster_observability_raft_readiness_metrics_and_observer_json() {
+    use actors_tokio::{ClusterConfig, ClusterNode, NodeId, RaftClusterConfig};
+
+    let node_id = NodeId(1);
+    let node = ClusterNode::start(
+        ShardedSystem::builder(2).name("http-cluster").node(node_id),
+        ClusterConfig::new(node_id, "127.0.0.1:0".parse().unwrap()),
+    )
+    .await
+    .unwrap();
+    let raft = node
+        .start_raft_topology(RaftClusterConfig::new(8, &[(node_id, 2)]))
+        .await
+        .unwrap();
+
+    // Wait for single-node Raft quorum leader election.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while raft.leader_id().is_none() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "single-node Raft failed to elect a leader"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Attach ONLY cluster_observer + raft_topology (no sharded_observer) to verify both
+    // actor and cluster metrics render cleanly from cluster_observer alone.
+    let cfg = ActorObservabilityConfig::new()
+        .with_cluster_observer(node.observer_handle())
+        .with_raft_topology(Arc::clone(&raft))
+        .with_min_cluster_nodes(1);
+    let app = Router::new().with_actor_observability(cfg);
+
+    let ready = app
+        .clone()
+        .oneshot(Request::get("/readyz").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(ready.status(), StatusCode::OK);
+
+    // Requiring 2 live nodes on a 1-node cluster must flip /readyz to 503.
+    let strict_app = Router::new().with_actor_observability(
+        ActorObservabilityConfig::new()
+            .with_cluster_observer(node.observer_handle())
+            .with_raft_topology(Arc::clone(&raft))
+            .with_min_cluster_nodes(2),
+    );
+    let unready = strict_app
+        .oneshot(Request::get("/readyz").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(unready.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(body_text(unready).await.contains("need at least 2"));
+
+    let obs = app
+        .clone()
+        .oneshot(
+            Request::get("/observer?format=json")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(obs.status(), StatusCode::OK);
+    let json: serde_json::Value = serde_json::from_str(&body_text(obs).await).unwrap();
+    assert_eq!(json["node_id"].as_u64(), Some(1));
+    assert!(json["topology_epoch"].as_u64().unwrap_or(0) >= 1);
+    assert!(json["report"].as_str().is_some_and(|s| !s.is_empty()));
+
+    let metrics = app
+        .oneshot(Request::get("/metrics").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(metrics.status(), StatusCode::OK);
+    let body = body_text(metrics).await;
+    assert!(body.contains("actors_tokio_active_actors"));
+    assert!(body.contains("actors_tokio_cluster_frames_sent_total"));
+
+    node.shutdown().await;
+}
+
+#[test]
+fn readiness_state_toggle() {
+    let r = ReadinessState::new();
+    assert!(!r.is_draining());
+    r.set_draining();
+    assert!(r.is_draining());
+    r.set_ready();
+    assert!(!r.is_draining());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn trace_context_survives_multi_thread_work_stealing_and_drop_cleanup() {
+    let system = ShardedSystem::builder(2).name("http-mt").start().unwrap();
+    let cfg = ActorObservabilityConfig::new().with_sharded_observer(system.observer_handle());
+    let app = Router::new()
+        .route(
+            "/hop",
+            get(|ExtractedTrace(extracted): ExtractedTrace| async move {
+                for _ in 0..8 {
+                    assert_eq!(current_trace_context(), Some(extracted));
+                    tokio::task::yield_now().await;
+                }
+                assert_eq!(current_trace_context(), Some(extracted));
+                extracted.to_traceparent()
+            }),
+        )
+        .with_actor_observability(cfg.clone());
+
+    let incoming = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+    let parent = TraceContext::parse_traceparent(incoming).unwrap();
+
+    let mut handles = Vec::new();
+    for _ in 0..16 {
+        let app = app.clone();
+        handles.push(tokio::spawn(async move {
+            let resp = app
+                .oneshot(
+                    Request::get("/hop")
+                        .header(TRACEPARENT_HEADER, incoming)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let hdr = resp
+                .headers()
+                .get(TRACEPARENT_HEADER)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_string();
+            let body = body_text(resp).await;
+            assert_eq!(body, hdr);
+            let child = TraceContext::parse_traceparent(&hdr).unwrap();
+            assert_eq!(child.trace_id, parent.trace_id);
+            assert_ne!(child.parent_id, parent.parent_id);
+            assert!(current_trace_context().is_none());
+        }));
+    }
+    for h in handles {
+        h.await.unwrap();
+    }
+    assert_eq!(cfg.metrics().requests_in_flight.load(Ordering::Acquire), 0);
+    assert_eq!(cfg.metrics().http_2xx.load(Ordering::Acquire), 16);
+
+    // Dropping ActorHttpServerHandle without calling shutdown() must flip draining and abort cleanly.
+    let server = ActorHttpServer::bind("127.0.0.1:0".parse().unwrap(), app, &cfg)
+        .await
+        .unwrap();
+    let readiness = server.readiness();
+    assert!(!readiness.is_draining());
+    drop(server);
+    assert!(readiness.is_draining());
+
+    system.shutdown().await;
+}
