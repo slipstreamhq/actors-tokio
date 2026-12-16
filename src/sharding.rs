@@ -2,7 +2,7 @@
 //! [`ShardTransport`], lazy per-entity activation, race-free passivation, and
 //! zero head-of-line blocking end-to-end backpressure across Tokio `LocalSet` shards.
 
-use core::{fmt, future::Future, time::Duration};
+use core::{fmt, future::Future, pin::Pin, time::Duration};
 use std::{
     cell::RefCell,
     collections::{BTreeMap, VecDeque},
@@ -12,11 +12,11 @@ use std::{
 };
 
 use actor_core::{
-    Actor, ActorConfig, ActorContext, ActorRuntime, AskError, EntityConfig, EntityLifecycleState,
+    Actor, ActorConfig, ActorContext, AskError, EntityConfig, EntityLifecycleState,
     EntityObserverEntry, ExitReason, HashPartitioner, MAX_OBSERVER_TOP_ENTRIES, MailboxConfig,
     MailboxMetrics, PanicPolicy, Partitioner, RegionObserverSnapshot, RegionTarget, ReplyChannel,
-    ReplyFuture, ReplyTo, RunnerHooks, SendError, ShardError, ShardId, SignalSender,
-    StdPanicBoundary, TimedRegionTarget, TraceContext, TrySendError, run_actor, shared_mailbox,
+    ReplyFuture, ReplyTo, RunnerHooks, SendError, ShardError, ShardId, StdPanicBoundary,
+    TimedRegionTarget, TraceContext, TrySendError, run_actor_with_guard, shared_mailbox,
 };
 
 use crate::{
@@ -72,6 +72,42 @@ pub trait ShardTransport<Id, M>: Clone + Send + Sync + 'static {
 
     /// Gracefully shuts down all entities on `shard`.
     fn shutdown_shard(&self, shard: ShardId) -> impl Future<Output = ()> + Send;
+
+    /// Hash-accelerated variant of [`Self::send_to_shard`] carrying an optional precomputed
+    /// 64-bit routing hash from [`Partitioner::shard_and_hash`].
+    #[inline]
+    fn send_to_shard_hashed(
+        &self,
+        shard: ShardId,
+        entity_id: Id,
+        _hash: Option<u64>,
+        msg: M,
+    ) -> impl Future<Output = Result<(), ShardError<M>>> + Send {
+        self.send_to_shard(shard, entity_id, msg)
+    }
+
+    /// Hash-accelerated variant of [`Self::try_send_to_shard`].
+    #[inline]
+    fn try_send_to_shard_hashed(
+        &self,
+        shard: ShardId,
+        entity_id: Id,
+        _hash: Option<u64>,
+        msg: M,
+    ) -> impl Future<Output = Result<(), ShardError<M>>> + Send {
+        self.try_send_to_shard(shard, entity_id, msg)
+    }
+
+    /// Hash-accelerated variant of [`Self::resolve_entity`].
+    #[inline]
+    fn resolve_entity_hashed(
+        &self,
+        shard: ShardId,
+        entity_id: Id,
+        _hash: Option<u64>,
+    ) -> impl Future<Output = Result<ActorRef<M>, ShardError<()>>> + Send {
+        self.resolve_entity(shard, entity_id)
+    }
 }
 
 enum DeliverOutcome<M> {
@@ -354,10 +390,189 @@ mod route_cache {
 
     const MAX_CACHED_SLOTS_PER_THREAD: usize = 16;
     const MAX_CACHED_ENTITIES_PER_SLOT: usize = 4096;
+    const INITIAL_HASH_CAP: usize = 64;
+
+    /// Mixes a 64-bit partition hash (whose low bits are fixed per shard under power-of-two
+    /// sharding) into uniformly distributed table bucket bits.
+    #[inline(always)]
+    fn mix_slot_hash(hash: u64) -> usize {
+        let x = hash ^ (hash >> 33);
+        let x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        (x ^ (x >> 33)) as usize
+    }
+
+    struct RouteEntry<Id, M> {
+        hash: u64,
+        id: Id,
+        addr: ActorRef<M>,
+    }
+
+    /// Compact tombstone-free open-addressed hash table keyed by precomputed 64-bit hash.
+    struct FlatRouteTable<Id, M> {
+        slots: Vec<Option<RouteEntry<Id, M>>>,
+        len: usize,
+    }
+
+    impl<Id: Eq, M> FlatRouteTable<Id, M> {
+        const fn new() -> Self {
+            Self {
+                slots: Vec::new(),
+                len: 0,
+            }
+        }
+
+        #[inline]
+        fn len(&self) -> usize {
+            self.len
+        }
+
+        #[inline]
+        fn get(&self, hash: u64, id: &Id) -> Option<&ActorRef<M>> {
+            let cap = self.slots.len();
+            if cap == 0 {
+                return None;
+            }
+            let mask = cap - 1;
+            let mut idx = mix_slot_hash(hash) & mask;
+            loop {
+                match &self.slots[idx] {
+                    Some(entry) if entry.hash == hash && entry.id == *id => return Some(&entry.addr),
+                    Some(_) => idx = (idx + 1) & mask,
+                    None => return None,
+                }
+            }
+        }
+
+        fn clear(&mut self) {
+            if self.len == 0 {
+                return;
+            }
+            for slot in &mut self.slots {
+                *slot = None;
+            }
+            self.len = 0;
+        }
+
+        fn grow(&mut self) {
+            let new_cap = if self.slots.is_empty() {
+                INITIAL_HASH_CAP
+            } else {
+                self.slots.len() * 2
+            };
+            let mask = new_cap - 1;
+            let mut new_slots: Vec<Option<RouteEntry<Id, M>>> =
+                (0..new_cap).map(|_| None).collect();
+            for entry in self.slots.drain(..).flatten() {
+                let mut idx = mix_slot_hash(entry.hash) & mask;
+                while new_slots[idx].is_some() {
+                    idx = (idx + 1) & mask;
+                }
+                new_slots[idx] = Some(entry);
+            }
+            self.slots = new_slots;
+        }
+
+        fn insert(&mut self, hash: u64, id: Id, addr: ActorRef<M>) {
+            if self.slots.is_empty() || (self.len + 1) * 16 > self.slots.len() * 11 {
+                self.grow();
+            }
+            let mask = self.slots.len() - 1;
+            let mut idx = mix_slot_hash(hash) & mask;
+            loop {
+                match &mut self.slots[idx] {
+                    Some(entry) if entry.hash == hash && entry.id == id => {
+                        entry.addr = addr;
+                        return;
+                    }
+                    Some(_) => idx = (idx + 1) & mask,
+                    slot @ None => {
+                        *slot = Some(RouteEntry { hash, id, addr });
+                        self.len += 1;
+                        return;
+                    }
+                }
+            }
+        }
+
+        fn remove(&mut self, hash: u64, id: &Id) {
+            let cap = self.slots.len();
+            if cap == 0 {
+                return;
+            }
+            let mask = cap - 1;
+            let mut idx = mix_slot_hash(hash) & mask;
+            loop {
+                match &self.slots[idx] {
+                    Some(entry) if entry.hash == hash && entry.id == *id => break,
+                    Some(_) => idx = (idx + 1) & mask,
+                    None => return,
+                }
+            }
+            self.slots[idx] = None;
+            self.len -= 1;
+            let mut hole = idx;
+            let mut cur = (hole + 1) & mask;
+            while let Some(entry) = &self.slots[cur] {
+                let ideal = mix_slot_hash(entry.hash) & mask;
+                if (hole.wrapping_sub(ideal) & mask) < (cur.wrapping_sub(ideal) & mask) {
+                    self.slots[hole] = self.slots[cur].take();
+                    hole = cur;
+                }
+                cur = (cur + 1) & mask;
+            }
+        }
+    }
 
     struct TypedSlotCache<Id, M> {
         epoch: u64,
-        routes: BTreeMap<Id, ActorRef<M>>,
+        hash_routes: FlatRouteTable<Id, M>,
+        ord_routes: BTreeMap<Id, ActorRef<M>>,
+    }
+
+    impl<Id: Ord, M> TypedSlotCache<Id, M> {
+        fn new(epoch: u64) -> Self {
+            Self {
+                epoch,
+                hash_routes: FlatRouteTable::new(),
+                ord_routes: BTreeMap::new(),
+            }
+        }
+
+        #[inline]
+        fn get(&self, hash: Option<u64>, id: &Id) -> Option<&ActorRef<M>> {
+            match hash {
+                Some(h) => self.hash_routes.get(h, id),
+                None => self.ord_routes.get(id),
+            }
+        }
+
+        #[inline]
+        fn total_len(&self) -> usize {
+            self.hash_routes.len() + self.ord_routes.len()
+        }
+
+        fn clear(&mut self) {
+            self.hash_routes.clear();
+            self.ord_routes.clear();
+        }
+
+        fn insert(&mut self, hash: Option<u64>, id: Id, addr: ActorRef<M>) {
+            match hash {
+                Some(h) => self.hash_routes.insert(h, id, addr),
+                None => {
+                    self.ord_routes.insert(id, addr);
+                }
+            }
+        }
+
+        fn remove(&mut self, hash: Option<u64>, id: &Id) {
+            match hash {
+                Some(h) => self.hash_routes.remove(h, id),
+                None => {
+                    self.ord_routes.remove(id);
+                }
+            }
+        }
     }
 
     struct ThreadRouteCache {
@@ -410,6 +625,7 @@ mod route_cache {
     pub(super) fn try_deliver<Id, M>(
         dir: &ActiveDirectory<Id, M>,
         entity_id: &Id,
+        hash: Option<u64>,
         msg: M,
     ) -> CacheTryDeliver<M>
     where
@@ -436,7 +652,7 @@ mod route_cache {
                 if typed.epoch != cur_epoch {
                     return FastOutcome::Miss(MissKind::StaleEpoch(msg));
                 }
-                let Some(addr) = typed.routes.get(entity_id) else {
+                let Some(addr) = typed.get(hash, entity_id) else {
                     return FastOutcome::Miss(MissKind::NotFound(msg));
                 };
                 match addr.try_tell(msg) {
@@ -459,7 +675,7 @@ mod route_cache {
 
         match fast {
             FastOutcome::Done(outcome) => outcome,
-            FastOutcome::Miss(miss) => try_deliver_miss(dir, entity_id, cur_epoch, miss),
+            FastOutcome::Miss(miss) => try_deliver_miss(dir, entity_id, hash, cur_epoch, miss),
         }
     }
 
@@ -468,6 +684,7 @@ mod route_cache {
     fn try_deliver_miss<Id, M>(
         dir: &ActiveDirectory<Id, M>,
         entity_id: &Id,
+        hash: Option<u64>,
         cur_epoch: u64,
         miss: MissKind<M>,
     ) -> CacheTryDeliver<M>
@@ -482,7 +699,7 @@ mod route_cache {
                 m
             }
             MissKind::ClosedEntry(m) => {
-                remove_cached_entry::<Id, M>(dir.uid, entity_id);
+                remove_cached_entry::<Id, M>(dir.uid, hash, entity_id);
                 return CacheTryDeliver::Miss(m);
             }
         };
@@ -495,11 +712,11 @@ mod route_cache {
 
         match addr.try_tell(msg) {
             Ok(()) => {
-                insert_cached(dir.uid, ep, entity_id.clone(), addr);
+                insert_cached(dir.uid, ep, hash, entity_id.clone(), addr);
                 CacheTryDeliver::Delivered
             }
             Err(TrySendError::Full(m)) => {
-                insert_cached(dir.uid, ep, entity_id.clone(), addr.clone());
+                insert_cached(dir.uid, ep, hash, entity_id.clone(), addr.clone());
                 CacheTryDeliver::Full { addr, msg: m }
             }
             Err(TrySendError::Closed(m)) => CacheTryDeliver::Miss(m),
@@ -511,6 +728,7 @@ mod route_cache {
     pub(super) fn resolve<Id, M>(
         dir: &ActiveDirectory<Id, M>,
         entity_id: &Id,
+        hash: Option<u64>,
     ) -> Option<ActorRef<M>>
     where
         Id: Ord + Clone + 'static,
@@ -541,7 +759,7 @@ mod route_cache {
                 if typed.epoch != cur_epoch {
                     return ResolveFast::StaleEpoch;
                 }
-                let Some(addr) = typed.routes.get(entity_id) else {
+                let Some(addr) = typed.get(hash, entity_id) else {
                     return ResolveFast::NotFound;
                 };
                 if addr.is_closed() {
@@ -553,9 +771,9 @@ mod route_cache {
 
         match fast {
             ResolveFast::Hit(addr) => Some(addr),
-            ResolveFast::NotFound => resolve_miss(dir, entity_id, cur_epoch, false, false),
-            ResolveFast::StaleEpoch => resolve_miss(dir, entity_id, cur_epoch, true, false),
-            ResolveFast::ClosedEntry => resolve_miss(dir, entity_id, cur_epoch, false, true),
+            ResolveFast::NotFound => resolve_miss(dir, entity_id, hash, cur_epoch, false, false),
+            ResolveFast::StaleEpoch => resolve_miss(dir, entity_id, hash, cur_epoch, true, false),
+            ResolveFast::ClosedEntry => resolve_miss(dir, entity_id, hash, cur_epoch, false, true),
         }
     }
 
@@ -564,6 +782,7 @@ mod route_cache {
     fn resolve_miss<Id, M>(
         dir: &ActiveDirectory<Id, M>,
         entity_id: &Id,
+        hash: Option<u64>,
         cur_epoch: u64,
         stale_epoch: bool,
         closed_entry: bool,
@@ -575,14 +794,14 @@ mod route_cache {
         if stale_epoch {
             clear_slot_epoch::<Id, M>(dir.uid, cur_epoch);
         } else if closed_entry {
-            remove_cached_entry::<Id, M>(dir.uid, entity_id);
+            remove_cached_entry::<Id, M>(dir.uid, hash, entity_id);
         }
 
         let (ep, fetched) = dir.read_with_epoch(entity_id);
         if let Some(addr) = fetched
             && !addr.is_closed()
         {
-            insert_cached(dir.uid, ep, entity_id.clone(), addr.clone());
+            insert_cached(dir.uid, ep, hash, entity_id.clone(), addr.clone());
             return Some(addr);
         }
         None
@@ -622,7 +841,7 @@ mod route_cache {
                     .and_then(|c| c.downcast_mut::<TypedSlotCache<Id, M>>())
                 && typed.epoch < new_epoch
             {
-                typed.routes.clear();
+                typed.clear();
                 typed.epoch = new_epoch;
             }
         });
@@ -630,7 +849,7 @@ mod route_cache {
 
     #[cold]
     #[inline(never)]
-    fn remove_cached_entry<Id, M>(uid: u64, entity_id: &Id)
+    fn remove_cached_entry<Id, M>(uid: u64, hash: Option<u64>, entity_id: &Id)
     where
         Id: Ord + 'static,
         M: 'static,
@@ -642,14 +861,14 @@ mod route_cache {
                     .as_deref_mut()
                     .and_then(|c| c.downcast_mut::<TypedSlotCache<Id, M>>())
             {
-                typed.routes.remove(entity_id);
+                typed.remove(hash, entity_id);
             }
         });
     }
 
     #[cold]
     #[inline(never)]
-    fn insert_cached<Id, M>(uid: u64, epoch: u64, entity_id: Id, addr: ActorRef<M>)
+    fn insert_cached<Id, M>(uid: u64, epoch: u64, hash: Option<u64>, entity_id: Id, addr: ActorRef<M>)
     where
         Id: Ord + 'static,
         M: 'static,
@@ -666,17 +885,17 @@ mod route_cache {
                     if epoch < typed.epoch {
                         return;
                     }
-                    if typed.epoch != epoch || typed.routes.len() >= MAX_CACHED_ENTITIES_PER_SLOT {
-                        typed.routes.clear();
+                    if typed.epoch != epoch || typed.total_len() >= MAX_CACHED_ENTITIES_PER_SLOT {
+                        typed.clear();
                         typed.epoch = epoch;
                     }
-                    typed.routes.insert(entity_id, addr);
+                    typed.insert(hash, entity_id, addr);
                 }
                 return;
             }
-            let mut routes = BTreeMap::new();
-            routes.insert(entity_id, addr);
-            let boxed: Box<dyn Any> = Box::new(TypedSlotCache { epoch, routes });
+            let mut slot_cache = TypedSlotCache::new(epoch);
+            slot_cache.insert(hash, entity_id, addr);
+            let boxed: Box<dyn Any> = Box::new(slot_cache);
             if tc.len < MAX_CACHED_SLOTS_PER_THREAD {
                 let idx = tc.len;
                 tc.uids[idx] = uid;
@@ -702,6 +921,7 @@ mod route_cache {
     pub(super) fn try_deliver<Id, M>(
         dir: &ActiveDirectory<Id, M>,
         entity_id: &Id,
+        _hash: Option<u64>,
         msg: M,
     ) -> CacheTryDeliver<M>
     where
@@ -724,6 +944,7 @@ mod route_cache {
     pub(super) fn resolve<Id, M>(
         dir: &ActiveDirectory<Id, M>,
         entity_id: &Id,
+        _hash: Option<u64>,
     ) -> Option<ActorRef<M>>
     where
         Id: Ord + Clone + 'static,
@@ -855,7 +1076,7 @@ where
 {
     let actor_id = state.system.next_actor_id();
     let (tx, rx) = shared_mailbox::<A::Msg>(actor_id, state.config.mailbox);
-    let addr = ActorRef::new(tx.clone());
+    let addr = ActorRef::new(tx);
 
     let inspect_ref = addr.clone();
     state
@@ -891,11 +1112,9 @@ where
     };
 
     let runtime: TokioLocalRuntime = state.system.runtime().clone();
+    let runtime_handle = state.system.runtime_handle();
     let boundary = StdPanicBoundary::new(state.panic_policy);
-
-    let signal_tx: SignalSender = Rc::new(move |sig| {
-        let _ = tx.send_system(sig);
-    });
+    let dyn_boundary = state.system.dyn_boundary(state.panic_policy);
 
     let host_for_factory = Rc::clone(host_rc);
     let id_for_factory = entity_id.clone();
@@ -965,25 +1184,27 @@ where
     let hooks = RunnerHooks {
         on_passivate: Some(on_passivate),
         on_exit: Some(on_exit),
-        id_gen: Some(state.system.id_gen()),
+        id_gen: None,
         services: Some(state.system.services().clone()),
     };
 
-    let rt_spawn = runtime.clone();
-    rt_spawn.spawn_local(async move {
-        let _ = run_actor(
+    if let Some(gate_guard) = runtime.try_acquire_gate_guard() {
+        tokio::task::spawn_local(run_actor_with_guard(
             actor_id,
             factory,
             rx,
-            signal_tx,
+            None,
             None,
             actor_config,
             runtime,
             boundary,
+            runtime_handle,
+            dyn_boundary,
             hooks,
-        )
-        .await;
-    });
+            gate_guard,
+            |_, _| {},
+        ));
+    }
 
     (addr, victims)
 }
@@ -1605,6 +1826,8 @@ impl<Id, M> fmt::Debug for DirectShardTransport<Id, M> {
     }
 }
 
+type BoxSendFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
 impl<Id, M> DirectShardTransport<Id, M> {
     /// Builds a transport from one [`ShardEndpoint`] per shard (`0..N`).
     ///
@@ -1679,6 +1902,144 @@ impl<Id, M> DirectShardTransport<Id, M> {
     fn shard_coord(&self, shard: ShardId) -> Option<&ActorRef<ShardCommand<Id, M>>> {
         self.shards.get(shard.as_usize()).map(|slot| &slot.coord)
     }
+
+    #[cold]
+    #[inline(never)]
+    fn send_to_shard_slow<'a>(
+        &'a self,
+        slot: &'a DirectShardSlot<Id, M>,
+        entity_id: Id,
+        mut msg: M,
+        initial_addr: Option<ActorRef<M>>,
+    ) -> BoxSendFuture<'a, Result<(), ShardError<M>>>
+    where
+        Id: Ord + Clone + Send + Sync + 'static,
+        M: Send + 'static,
+    {
+        Box::pin(async move {
+            if let Some(addr) = initial_addr {
+                match addr.tell(msg).await {
+                    Ok(()) => return Ok(()),
+                    Err(SendError::Closed(m)) => {
+                        msg = m;
+                    }
+                    Err(SendError::Unavailable) => return Err(ShardError::Unavailable),
+                }
+            }
+            let coord = &slot.coord;
+            let mut retries = 0u8;
+            loop {
+                let (reply, rx) = ReplyTo::channel();
+                if let Err(err) = coord
+                    .tell(ShardCommand::Deliver {
+                        id: entity_id.clone(),
+                        msg,
+                        reply,
+                    })
+                    .await
+                {
+                    return match err {
+                        SendError::Closed(ShardCommand::Deliver { msg: unsent, .. }) => {
+                            Err(ShardError::Closed(unsent))
+                        }
+                        _ => Err(ShardError::Unavailable),
+                    };
+                }
+
+                match rx.await {
+                    Ok(DeliverOutcome::Delivered) => return Ok(()),
+                    Ok(DeliverOutcome::Closed(m)) => return Err(ShardError::Closed(m)),
+                    Ok(DeliverOutcome::RetryDirect { addr, msg: m }) => match addr.tell(m).await {
+                        Ok(()) => return Ok(()),
+                        Err(SendError::Closed(m)) => {
+                            if retries >= 2 {
+                                return Err(ShardError::Closed(m));
+                            }
+                            retries += 1;
+                            msg = m;
+                        }
+                        Err(SendError::Unavailable) => return Err(ShardError::Unavailable),
+                    },
+                    Ok(DeliverOutcome::WaitPassivation { ready, msg: m }) => {
+                        let _ = ready.await;
+                        msg = m;
+                    }
+                    Ok(DeliverOutcome::RetryCoordinator(m)) => {
+                        if retries >= 2 {
+                            return Err(ShardError::Closed(m));
+                        }
+                        retries += 1;
+                        msg = m;
+                    }
+                    Err(_) => return Err(ShardError::Unavailable),
+                }
+            }
+        })
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn try_send_to_shard_slow<'a>(
+        &'a self,
+        slot: &'a DirectShardSlot<Id, M>,
+        entity_id: Id,
+        msg: M,
+    ) -> BoxSendFuture<'a, Result<(), ShardError<M>>>
+    where
+        Id: Ord + Clone + Send + Sync + 'static,
+        M: Send + 'static,
+    {
+        Box::pin(async move {
+            let coord = &slot.coord;
+            let (reply, rx) = ReplyTo::channel();
+            if let Err(err) = coord
+                .tell(ShardCommand::TryDeliver {
+                    id: entity_id,
+                    msg,
+                    reply,
+                })
+                .await
+            {
+                return match err {
+                    SendError::Closed(ShardCommand::TryDeliver { msg: unsent, .. }) => {
+                        Err(ShardError::Closed(unsent))
+                    }
+                    _ => Err(ShardError::Unavailable),
+                };
+            }
+
+            match rx.await {
+                Ok(res) => res,
+                Err(_) => Err(ShardError::Unavailable),
+            }
+        })
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn resolve_entity_slow<'a>(
+        &'a self,
+        slot: &'a DirectShardSlot<Id, M>,
+        entity_id: Id,
+    ) -> BoxSendFuture<'a, Result<ActorRef<M>, ShardError<()>>>
+    where
+        Id: Ord + Clone + Send + Sync + 'static,
+        M: Send + 'static,
+    {
+        Box::pin(async move {
+            match slot
+                .coord
+                .ask(|reply| ShardCommand::Resolve {
+                    id: entity_id,
+                    reply,
+                })
+                .await
+            {
+                Ok(res) => res,
+                Err(_) => Err(ShardError::Closed(())),
+            }
+        })
+    }
 }
 
 impl<Id, M> ShardTransport<Id, M> for DirectShardTransport<Id, M>
@@ -1691,10 +2052,22 @@ where
         self.shards.len()
     }
 
+    #[inline]
     async fn send_to_shard(
         &self,
         shard: ShardId,
         entity_id: Id,
+        msg: M,
+    ) -> Result<(), ShardError<M>> {
+        self.send_to_shard_hashed(shard, entity_id, None, msg).await
+    }
+
+    #[inline]
+    async fn send_to_shard_hashed(
+        &self,
+        shard: ShardId,
+        entity_id: Id,
+        hash: Option<u64>,
         mut msg: M,
     ) -> Result<(), ShardError<M>> {
         let Some(slot) = self.shard_slot(shard) else {
@@ -1705,16 +2078,14 @@ where
             });
         };
 
+        let mut initial_addr = None;
         if let Some(routes) = &slot.active_routes {
-            match route_cache::try_deliver(routes, &entity_id, msg) {
+            match route_cache::try_deliver(routes, &entity_id, hash, msg) {
                 CacheTryDeliver::Delivered => return Ok(()),
-                CacheTryDeliver::Full { addr, msg: m } => match addr.tell(m).await {
-                    Ok(()) => return Ok(()),
-                    Err(SendError::Closed(m)) => {
-                        msg = m;
-                    }
-                    Err(SendError::Unavailable) => return Err(ShardError::Unavailable),
-                },
+                CacheTryDeliver::Full { addr, msg: m } => {
+                    initial_addr = Some(addr);
+                    msg = m;
+                }
                 CacheTryDeliver::Unavailable => return Err(ShardError::Unavailable),
                 CacheTryDeliver::Miss(m) => {
                     msg = m;
@@ -1722,60 +2093,27 @@ where
             }
         }
 
-        let coord = &slot.coord;
-        let mut retries = 0u8;
-        loop {
-            let (reply, rx) = ReplyTo::channel();
-            if let Err(err) = coord
-                .tell(ShardCommand::Deliver {
-                    id: entity_id.clone(),
-                    msg,
-                    reply,
-                })
-                .await
-            {
-                return match err {
-                    SendError::Closed(ShardCommand::Deliver { msg: unsent, .. }) => {
-                        Err(ShardError::Closed(unsent))
-                    }
-                    _ => Err(ShardError::Unavailable),
-                };
-            }
-
-            match rx.await {
-                Ok(DeliverOutcome::Delivered) => return Ok(()),
-                Ok(DeliverOutcome::Closed(m)) => return Err(ShardError::Closed(m)),
-                Ok(DeliverOutcome::RetryDirect { addr, msg: m }) => match addr.tell(m).await {
-                    Ok(()) => return Ok(()),
-                    Err(SendError::Closed(m)) => {
-                        if retries >= 2 {
-                            return Err(ShardError::Closed(m));
-                        }
-                        retries += 1;
-                        msg = m;
-                    }
-                    Err(SendError::Unavailable) => return Err(ShardError::Unavailable),
-                },
-                Ok(DeliverOutcome::WaitPassivation { ready, msg: m }) => {
-                    let _ = ready.await;
-                    msg = m;
-                }
-                Ok(DeliverOutcome::RetryCoordinator(m)) => {
-                    if retries >= 2 {
-                        return Err(ShardError::Closed(m));
-                    }
-                    retries += 1;
-                    msg = m;
-                }
-                Err(_) => return Err(ShardError::Unavailable),
-            }
-        }
+        self.send_to_shard_slow(slot, entity_id, msg, initial_addr)
+            .await
     }
 
+    #[inline]
     async fn try_send_to_shard(
         &self,
         shard: ShardId,
         entity_id: Id,
+        msg: M,
+    ) -> Result<(), ShardError<M>> {
+        self.try_send_to_shard_hashed(shard, entity_id, None, msg)
+            .await
+    }
+
+    #[inline]
+    async fn try_send_to_shard_hashed(
+        &self,
+        shard: ShardId,
+        entity_id: Id,
+        hash: Option<u64>,
         mut msg: M,
     ) -> Result<(), ShardError<M>> {
         let Some(slot) = self.shard_slot(shard) else {
@@ -1787,7 +2125,7 @@ where
         };
 
         if let Some(routes) = &slot.active_routes {
-            match route_cache::try_deliver(routes, &entity_id, msg) {
+            match route_cache::try_deliver(routes, &entity_id, hash, msg) {
                 CacheTryDeliver::Delivered => return Ok(()),
                 CacheTryDeliver::Full { msg: m, .. } => return Err(ShardError::Full(m)),
                 CacheTryDeliver::Unavailable => return Err(ShardError::Unavailable),
@@ -1797,34 +2135,24 @@ where
             }
         }
 
-        let coord = &slot.coord;
-        let (reply, rx) = ReplyTo::channel();
-        if let Err(err) = coord
-            .tell(ShardCommand::TryDeliver {
-                id: entity_id,
-                msg,
-                reply,
-            })
-            .await
-        {
-            return match err {
-                SendError::Closed(ShardCommand::TryDeliver { msg: unsent, .. }) => {
-                    Err(ShardError::Closed(unsent))
-                }
-                _ => Err(ShardError::Unavailable),
-            };
-        }
-
-        match rx.await {
-            Ok(res) => res,
-            Err(_) => Err(ShardError::Unavailable),
-        }
+        self.try_send_to_shard_slow(slot, entity_id, msg).await
     }
 
+    #[inline]
     async fn resolve_entity(
         &self,
         shard: ShardId,
         entity_id: Id,
+    ) -> Result<ActorRef<M>, ShardError<()>> {
+        self.resolve_entity_hashed(shard, entity_id, None).await
+    }
+
+    #[inline]
+    async fn resolve_entity_hashed(
+        &self,
+        shard: ShardId,
+        entity_id: Id,
+        hash: Option<u64>,
     ) -> Result<ActorRef<M>, ShardError<()>> {
         let Some(slot) = self.shard_slot(shard) else {
             return Err(ShardError::InvalidShard {
@@ -1835,22 +2163,12 @@ where
         };
 
         if let Some(routes) = &slot.active_routes
-            && let Some(addr) = route_cache::resolve(routes, &entity_id)
+            && let Some(addr) = route_cache::resolve(routes, &entity_id, hash)
         {
             return Ok(addr);
         }
 
-        match slot
-            .coord
-            .ask(|reply| ShardCommand::Resolve {
-                id: entity_id,
-                reply,
-            })
-            .await
-        {
-            Ok(res) => res,
-            Err(_) => Err(ShardError::Closed(())),
-        }
+        self.resolve_entity_slow(slot, entity_id).await
     }
 
     fn passivate_entity(&self, shard: ShardId, entity_id: Id) -> Result<(), ShardError<()>> {
@@ -1973,24 +2291,46 @@ where
 
     /// Asynchronously delivers `msg` to entity `entity_id` with full cross-core
     /// backpressure and zero head-of-line blocking.
-    pub async fn tell(&self, entity_id: Id, msg: M) -> Result<(), ShardError<M>> {
-        let shard = self.shard_for(&entity_id);
-        self.transport.send_to_shard(shard, entity_id, msg).await
+    #[inline]
+    pub fn tell(
+        &self,
+        entity_id: Id,
+        msg: M,
+    ) -> impl Future<Output = Result<(), ShardError<M>>> + Send + use<'_, Id, M, T, P> {
+        let (shard, hash) = self
+            .partitioner
+            .shard_and_hash(&entity_id, self.transport.num_shards());
+        self.transport
+            .send_to_shard_hashed(shard, entity_id, hash, msg)
     }
 
     /// Non-blockingly delivers `msg` to entity `entity_id`.
-    pub async fn try_tell(&self, entity_id: Id, msg: M) -> Result<(), ShardError<M>> {
-        let shard = self.shard_for(&entity_id);
+    #[inline]
+    pub fn try_tell(
+        &self,
+        entity_id: Id,
+        msg: M,
+    ) -> impl Future<Output = Result<(), ShardError<M>>> + Send + use<'_, Id, M, T, P> {
+        let (shard, hash) = self
+            .partitioner
+            .shard_and_hash(&entity_id, self.transport.num_shards());
         self.transport
-            .try_send_to_shard(shard, entity_id, msg)
-            .await
+            .try_send_to_shard_hashed(shard, entity_id, hash, msg)
     }
 
     /// Resolves (and lazily activates) a direct [`ActorRef<M>`] for `entity_id`,
     /// bypassing the shard coordinator for subsequent hot-entity messages.
-    pub async fn entity_ref(&self, entity_id: Id) -> Result<ActorRef<M>, ShardError<()>> {
-        let shard = self.shard_for(&entity_id);
-        self.transport.resolve_entity(shard, entity_id).await
+    #[inline]
+    pub fn entity_ref(
+        &self,
+        entity_id: Id,
+    ) -> impl Future<Output = Result<ActorRef<M>, ShardError<()>>> + Send + use<'_, Id, M, T, P>
+    {
+        let (shard, hash) = self
+            .partitioner
+            .shard_and_hash(&entity_id, self.transport.num_shards());
+        self.transport
+            .resolve_entity_hashed(shard, entity_id, hash)
     }
 
     /// Sends a typed request to entity `entity_id` and awaits the reply.

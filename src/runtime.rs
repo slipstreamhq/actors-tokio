@@ -46,7 +46,7 @@ impl Default for TaskGate {
     }
 }
 
-struct GateGuard {
+pub(crate) struct GateGuard {
     state: Rc<RefCell<TaskGateState>>,
 }
 
@@ -91,21 +91,31 @@ impl TaskGate {
         self.state.borrow().active
     }
 
+    /// Acquires a [`GateGuard`] if the gate is open, allowing callers to attach the guard
+    /// directly inside a single `tokio::task::spawn_local(async move { ... })` block without
+    /// nesting a second async state machine (which doubles future size).
+    #[inline]
+    pub(crate) fn try_acquire_guard(&self) -> Option<GateGuard> {
+        {
+            let mut st = self.state.borrow_mut();
+            if !st.open {
+                return None;
+            }
+            st.active += 1;
+        }
+        Some(GateGuard {
+            state: Rc::clone(&self.state),
+        })
+    }
+
     /// Spawns `future` onto the current Tokio `LocalSet` / `LocalRuntime` if the
     /// gate is still open. Returns `false` and drops `future` once closing.
     pub fn spawn_local<F>(&self, future: F) -> bool
     where
         F: Future<Output = ()> + 'static,
     {
-        {
-            let mut st = self.state.borrow_mut();
-            if !st.open {
-                return false;
-            }
-            st.active += 1;
-        }
-        let guard = GateGuard {
-            state: Rc::clone(&self.state),
+        let Some(guard) = self.try_acquire_guard() else {
+            return false;
         };
         tokio::task::spawn_local(async move {
             let _guard = guard;
@@ -186,6 +196,15 @@ impl TokioLocalRuntime {
     pub fn gate(&self) -> Option<&TaskGate> {
         self.gate.as_ref()
     }
+
+    /// Acquires the optional [`TaskGate`] guard (`None` when the gate is closed).
+    #[inline]
+    pub(crate) fn try_acquire_gate_guard(&self) -> Option<Option<GateGuard>> {
+        match &self.gate {
+            Some(gate) => gate.try_acquire_guard().map(Some),
+            None => Some(None),
+        }
+    }
 }
 
 enum TokioSleepState {
@@ -258,8 +277,19 @@ impl ActorRuntime for TokioLocalRuntime {
         false
     }
 
+    #[inline]
     async fn yield_if_needed(&self) {
-        tokio::task::yield_now().await;
+        let mut yielded = false;
+        poll_fn(|cx| {
+            if yielded {
+                Poll::Ready(())
+            } else {
+                yielded = true;
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            }
+        })
+        .await;
     }
 
     #[inline]

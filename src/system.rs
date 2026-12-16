@@ -15,17 +15,18 @@ use std::{
 };
 
 use actor_core::{
-    Actor, ActorConfig, ActorId, ActorIdGenerator, ActorMailboxEntry, ActorRuntime, ActorSysStatus,
+    Actor, ActorConfig, ActorId, ActorIdGenerator, ActorMailboxEntry, ActorSysStatus,
     AskError, AsyncFnActor, Codec, DeadLetterHook, DurableStateActor, DurableStateAdapter,
     DurableStateConfig, DynamicChildError, EntityConfig, EventJournal, ExitReason, FnActor,
     FnContext, FsmAdapter, FsmConfig, JournalError, LocalEventBus, LocalMailboxRx, LocalMailboxTx,
     LocalReceptionist, LocalRef, LocalShardRegion, MAX_OBSERVER_TOP_ENTRIES, MailboxMetrics,
     MessagePriority, NodeId, PanicPolicy, PersistenceConfig, PersistentActor,
-    PersistentActorAdapter, RegionObserverSnapshot, ReplyTo, RunnerHooks, SendDeadLetterHook,
-    ShardId, ShardObserverSnapshot, ShardServices, SharedMailboxRx, SharedMailboxTx, SignalSender,
-    SnapshotStore, StateMachineActor, StateStore, StdPanicBoundary, SupervisorBuilder,
-    SupervisorConfig, SupervisorHandle, SupervisorMsg, local_mailbox_with_dead_letters,
-    local_priority_mailbox, run_actor, shared_mailbox_with_dead_letters, shared_priority_mailbox,
+    PersistentActorAdapter, PollBoundary, RegionObserverSnapshot, ReplyTo, RunnerHooks,
+    RuntimeHandle, SendDeadLetterHook, ShardId, ShardObserverSnapshot, ShardServices,
+    SharedMailboxRx, SharedMailboxTx, SnapshotStore, StateMachineActor, StateStore,
+    StdPanicBoundary, SupervisorBuilder, SupervisorConfig, SupervisorHandle, SupervisorMsg,
+    TrackedMailbox, local_mailbox_with_dead_letters, local_priority_mailbox,
+    run_actor_with_guard, shared_mailbox_with_dead_letters, shared_priority_mailbox,
 };
 
 use crate::{
@@ -53,46 +54,42 @@ struct SystemActorHandle {
     kill_fn: Box<dyn Fn()>,
 }
 
-trait TrackedActorOps {
-    fn metrics(&self) -> MailboxMetrics;
-    fn inspect(&self, reply: ReplyTo<ActorSysStatus>) -> bool;
-    fn drain_and_stop(&self);
-    fn kill(&self);
+enum TrackedMailboxHandle {
+    Local(Rc<dyn TrackedMailbox>),
+    Shared(Arc<dyn TrackedMailbox + Send + Sync>),
 }
 
-impl<M: 'static> TrackedActorOps for LocalRef<M> {
+impl TrackedMailboxHandle {
+    #[inline]
     fn metrics(&self) -> MailboxMetrics {
-        LocalRef::metrics(self)
+        match self {
+            Self::Local(mb) => mb.metrics(),
+            Self::Shared(mb) => mb.metrics(),
+        }
     }
 
+    #[inline]
     fn inspect(&self, reply: ReplyTo<ActorSysStatus>) -> bool {
-        self.request_sys_status(reply)
+        match self {
+            Self::Local(mb) => mb.request_sys_status(reply),
+            Self::Shared(mb) => mb.request_sys_status(reply),
+        }
     }
 
+    #[inline]
     fn drain_and_stop(&self) {
-        let _ = LocalRef::drain_and_stop(self);
+        match self {
+            Self::Local(mb) => mb.drain_and_stop(),
+            Self::Shared(mb) => mb.drain_and_stop(),
+        }
     }
 
+    #[inline]
     fn kill(&self) {
-        let _ = LocalRef::kill(self);
-    }
-}
-
-impl<M: Send + 'static> TrackedActorOps for ActorRef<M> {
-    fn metrics(&self) -> MailboxMetrics {
-        ActorRef::metrics(self)
-    }
-
-    fn inspect(&self, reply: ReplyTo<ActorSysStatus>) -> bool {
-        self.request_sys_status(reply)
-    }
-
-    fn drain_and_stop(&self) {
-        let _ = ActorRef::drain_and_stop(self);
-    }
-
-    fn kill(&self) {
-        let _ = ActorRef::kill(self);
+        match self {
+            Self::Local(mb) => mb.kill(),
+            Self::Shared(mb) => mb.kill(),
+        }
     }
 }
 
@@ -101,7 +98,7 @@ const ACTOR_SLOT_NONE: usize = usize::MAX;
 struct TrackedActor {
     id: ActorId,
     type_name: &'static str,
-    ops: Box<dyn TrackedActorOps>,
+    ops: TrackedMailboxHandle,
 }
 
 enum ActorSlot {
@@ -215,6 +212,9 @@ struct SystemInner {
     id_gen: Rc<ActorIdGenerator>,
     gate: TaskGate,
     runtime: TokioLocalRuntime,
+    runtime_handle: RuntimeHandle,
+    isolate_boundary: Rc<dyn PollBoundary>,
+    propagate_boundary: Rc<dyn PollBoundary>,
     actors: Rc<RefCell<TrackedActorTable>>,
     entity_inspectors: Rc<RefCell<BTreeMap<ActorId, EntityInspectFn>>>,
     shutdown_hooks: RefCell<Vec<SystemActorHandle>>,
@@ -267,13 +267,22 @@ impl LocalActorSystem {
     pub fn with_shard(node: NodeId, shard: ShardId) -> Self {
         let gate = TaskGate::new();
         let runtime = TokioLocalRuntime::with_gate(Some(gate.clone()));
+        let id_gen = Rc::new(ActorIdGenerator::new(node, shard));
+        let runtime_handle = RuntimeHandle::new(runtime.clone(), Rc::clone(&id_gen));
+        let isolate_boundary: Rc<dyn PollBoundary> =
+            Rc::new(StdPanicBoundary::new(PanicPolicy::Isolate));
+        let propagate_boundary: Rc<dyn PollBoundary> =
+            Rc::new(StdPanicBoundary::new(PanicPolicy::Propagate));
         Self {
             inner: Rc::new(SystemInner {
                 node,
                 shard,
-                id_gen: Rc::new(ActorIdGenerator::new(node, shard)),
+                id_gen,
                 gate,
                 runtime,
+                runtime_handle,
+                isolate_boundary,
+                propagate_boundary,
                 actors: Rc::new(RefCell::new(TrackedActorTable::new())),
                 entity_inspectors: Rc::new(RefCell::new(BTreeMap::new())),
                 shutdown_hooks: RefCell::new(Vec::new()),
@@ -752,10 +761,17 @@ impl LocalActorSystem {
         self.inner.id_gen.next_id()
     }
 
-    /// Returns the shared shard-local [`ActorIdGenerator`].
     #[inline]
-    pub(crate) fn id_gen(&self) -> Rc<ActorIdGenerator> {
-        Rc::clone(&self.inner.id_gen)
+    pub(crate) fn runtime_handle(&self) -> RuntimeHandle {
+        self.inner.runtime_handle.clone()
+    }
+
+    #[inline]
+    pub(crate) fn dyn_boundary(&self, policy: PanicPolicy) -> Rc<dyn PollBoundary> {
+        match policy {
+            PanicPolicy::Isolate => Rc::clone(&self.inner.isolate_boundary),
+            PanicPolicy::Propagate => Rc::clone(&self.inner.propagate_boundary),
+        }
     }
 
     /// Installs a shard-wide dead-letter observability hook attached to all actors
@@ -922,24 +938,21 @@ impl LocalActorSystem {
         A: Actor,
         F: FnMut() -> A + 'static,
     {
-        let addr = LocalRef::new(tx.clone());
-
-        let tx_sig = tx.clone();
-        let signal_tx: SignalSender = Rc::new(move |sig| {
-            let _ = tx_sig.send_system(sig);
-        });
+        let tracked = TrackedMailboxHandle::Local(tx.tracked_handle());
+        let addr = LocalRef::new(tx);
 
         let slot = self.record_actor_spawn(TrackedActor {
             id: actor_id,
             type_name: core::any::type_name::<A>(),
-            ops: Box::new(addr.clone()),
+            ops: tracked,
         });
         let actors_table = Rc::clone(&self.inner.actors);
         let runtime = self.inner.runtime.clone();
+        let runtime_handle = self.inner.runtime_handle.clone();
         let boundary = StdPanicBoundary::new(config.panic_policy);
+        let dyn_boundary = self.dyn_boundary(config.panic_policy);
         let self_local = Some(addr.clone());
 
-        let id_gen = Rc::clone(&self.inner.id_gen);
         let services = self.inner.services.clone();
         let exit_guard = ActorExitGuard {
             table: actors_table,
@@ -948,29 +961,29 @@ impl LocalActorSystem {
             on_exit: None,
             reason: None,
         };
-        runtime.spawn_local({
-            let runtime = runtime.clone();
-            async move {
-                let _exit_guard = exit_guard;
-                let _ = run_actor(
-                    actor_id,
-                    factory,
-                    rx,
-                    signal_tx,
-                    self_local,
-                    config,
-                    runtime,
-                    boundary,
-                    RunnerHooks {
-                        on_passivate: None,
-                        on_exit: None,
-                        id_gen: Some(id_gen),
-                        services: Some(services),
-                    },
-                )
-                .await;
-            }
-        });
+        let Some(gate_guard) = runtime.try_acquire_gate_guard() else {
+            return addr;
+        };
+        tokio::task::spawn_local(run_actor_with_guard(
+            actor_id,
+            factory,
+            rx,
+            None,
+            self_local,
+            config,
+            runtime,
+            boundary,
+            runtime_handle,
+            dyn_boundary,
+            RunnerHooks {
+                on_passivate: None,
+                on_exit: None,
+                id_gen: None,
+                services: Some(services),
+            },
+            (exit_guard, gate_guard),
+            |_, _| {},
+        ));
 
         addr
     }
@@ -1054,29 +1067,29 @@ impl LocalActorSystem {
         A::Msg: Send,
         F: FnMut() -> A + 'static,
     {
-        let addr = ActorRef::new(tx.clone());
-
-        let tx_sig = tx.clone();
-        let signal_tx: SignalSender = Rc::new(move |sig| {
-            let _ = tx_sig.send_system(sig);
-        });
+        let tracked = TrackedMailboxHandle::Shared(tx.tracked_handle());
+        let addr = ActorRef::new(tx);
 
         let slot = self.record_actor_spawn(TrackedActor {
             id: actor_id,
             type_name: core::any::type_name::<A>(),
-            ops: Box::new(addr.clone()),
+            ops: tracked,
         });
         let actors_table = Rc::clone(&self.inner.actors);
         let prev_exit = hooks.on_exit.take();
-        if hooks.id_gen.is_none() {
-            hooks.id_gen = Some(Rc::clone(&self.inner.id_gen));
-        }
         if hooks.services.is_none() {
             hooks.services = Some(self.inner.services.clone());
         }
 
         let runtime = self.inner.runtime.clone();
+        let runtime_handle = match hooks.id_gen.take() {
+            Some(id_gen) if !Rc::ptr_eq(&id_gen, &self.inner.id_gen) => {
+                RuntimeHandle::new(runtime.clone(), id_gen)
+            }
+            _ => self.inner.runtime_handle.clone(),
+        };
         let boundary = StdPanicBoundary::new(config.panic_policy);
+        let dyn_boundary = self.dyn_boundary(config.panic_policy);
         let exit_guard = ActorExitGuard {
             table: actors_table,
             slot,
@@ -1085,16 +1098,27 @@ impl LocalActorSystem {
             reason: None,
         };
 
-        runtime.spawn_local({
-            let runtime = runtime.clone();
-            async move {
-                let reason = run_actor(
-                    actor_id, factory, rx, signal_tx, None, config, runtime, boundary, hooks,
-                )
-                .await;
+        let Some(gate_guard) = runtime.try_acquire_gate_guard() else {
+            return addr;
+        };
+        tokio::task::spawn_local(run_actor_with_guard(
+            actor_id,
+            factory,
+            rx,
+            None,
+            None,
+            config,
+            runtime,
+            boundary,
+            runtime_handle,
+            dyn_boundary,
+            hooks,
+            (exit_guard, gate_guard),
+            |(exit_guard, gate_guard), reason| {
                 exit_guard.finish(reason);
-            }
-        });
+                drop(gate_guard);
+            },
+        ));
 
         addr
     }
