@@ -2096,3 +2096,95 @@ async fn tokio_wal_untagged_single_multi_conflict_and_large_segment_recovery() {
         })
         .await;
 }
+
+#[tokio::test]
+async fn spawn_after_shutdown_cleans_up_active_actor_count_and_runs_exit_callback() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let sys = LocalActorSystem::new();
+            let a = sys.spawn_local(|| {
+                FnActor::new(|_m: u32, _ctx| Ok::<(), Infallible>(()))
+            });
+            assert_eq!(sys.metrics().active_actors, 1);
+            drop(a);
+            sys.shutdown().await;
+            assert_eq!(sys.metrics().active_actors, 0);
+
+            // Spawning after gate closure drops the unpolled future immediately;
+            // ActorExitGuard must still run and keep active_actors == 0.
+            let _dead_local = sys.spawn_local(|| {
+                FnActor::new(|_m: u32, _ctx| Ok::<(), Infallible>(()))
+            });
+            assert_eq!(sys.metrics().active_actors, 0);
+
+            let exit_seen = Arc::new(std::sync::Mutex::new(None));
+            let exit_seen_c = Arc::clone(&exit_seen);
+            let _dead_obs = sys.spawn_observed(
+                ActorConfig::default(),
+                move |reason| {
+                    *exit_seen_c.lock().unwrap() = Some(reason);
+                },
+                || FnActor::new(|_m: u32, _ctx| Ok::<(), Infallible>(())),
+            );
+            assert_eq!(sys.metrics().active_actors, 0);
+            assert_eq!(*exit_seen.lock().unwrap(), Some(ExitReason::Killed));
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn shard_region_route_cache_invalidates_on_passivation_and_reactivation() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    let sys = ShardedSystem::builder(4).start().unwrap();
+    let next_gen = Arc::new(AtomicU64::new(1));
+    let next_gen_c = Arc::clone(&next_gen);
+
+    let region = sys
+        .start_region(EntityConfig::default(), move |_id: &u64| {
+            let gen_id = next_gen_c.fetch_add(1, Ordering::Relaxed);
+            FnActor::new(move |reply: ReplyTo<u64>, _ctx| {
+                let _ = reply.send(gen_id);
+                Ok::<(), Infallible>(())
+            })
+        })
+        .await
+        .unwrap();
+
+    // Populate TLS route cache across all 4 shards.
+    let mut initial_gens = Vec::new();
+    for id in 0u64..16 {
+        let g1 = region.ask(id, |r| r).await.unwrap();
+        let g2 = region.ask(id, |r| r).await.unwrap();
+        assert_eq!(g1, g2, "warm cached lookup must hit same entity instance");
+        initial_gens.push(g1);
+    }
+
+    // Passivate every entity so ActiveDirectory removes them and bumps epoch.
+    for id in 0u64..16 {
+        region.passivate(id).unwrap();
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while region.total_entity_count().await > 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "entities did not passivate in time"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    // Re-activating must invalidate stale TLS entries and reach fresh generations.
+    for (idx, &old_gen) in initial_gens.iter().enumerate() {
+        let id = idx as u64;
+        let new_gen = region.ask(id, |r| r).await.unwrap();
+        assert!(
+            new_gen > old_gen,
+            "entity {id} must reactivate with a newer generation ({new_gen} > {old_gen})"
+        );
+        assert_eq!(region.ask(id, |r| r).await.unwrap(), new_gen);
+    }
+
+    region.shutdown().await;
+    sys.shutdown().await;
+}

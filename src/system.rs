@@ -96,9 +96,113 @@ impl<M: Send + 'static> TrackedActorOps for ActorRef<M> {
     }
 }
 
+const ACTOR_SLOT_NONE: usize = usize::MAX;
+
 struct TrackedActor {
+    id: ActorId,
     type_name: &'static str,
     ops: Box<dyn TrackedActorOps>,
+}
+
+enum ActorSlot {
+    Occupied(TrackedActor),
+    Vacant { next_free: usize },
+}
+
+struct TrackedActorTable {
+    active: usize,
+    slots: Vec<ActorSlot>,
+    free_head: usize,
+}
+
+impl TrackedActorTable {
+    const fn new() -> Self {
+        Self {
+            active: 0,
+            slots: Vec::new(),
+            free_head: ACTOR_SLOT_NONE,
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, actor: TrackedActor) -> usize {
+        self.active = self.active.saturating_add(1);
+        if self.free_head != ACTOR_SLOT_NONE {
+            let idx = self.free_head;
+            if let ActorSlot::Vacant { next_free } = self.slots[idx] {
+                self.free_head = next_free;
+            }
+            self.slots[idx] = ActorSlot::Occupied(actor);
+            idx
+        } else {
+            let idx = self.slots.len();
+            self.slots.push(ActorSlot::Occupied(actor));
+            idx
+        }
+    }
+
+    #[inline]
+    fn remove(&mut self, idx: usize, id: ActorId) {
+        self.active = self.active.saturating_sub(1);
+        if let Some(slot) = self.slots.get_mut(idx)
+            && matches!(slot, ActorSlot::Occupied(entry) if entry.id == id)
+        {
+            *slot = ActorSlot::Vacant {
+                next_free: self.free_head,
+            };
+            self.free_head = idx;
+        }
+    }
+
+    #[inline]
+    fn get_by_id(&self, id: ActorId) -> Option<&TrackedActor> {
+        self.slots.iter().find_map(|s| match s {
+            ActorSlot::Occupied(entry) if entry.id == id => Some(entry),
+            _ => None,
+        })
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &TrackedActor> {
+        self.slots.iter().filter_map(|s| match s {
+            ActorSlot::Occupied(entry) => Some(entry),
+            ActorSlot::Vacant { .. } => None,
+        })
+    }
+
+    fn take_all(&mut self) -> Vec<TrackedActor> {
+        self.free_head = ACTOR_SLOT_NONE;
+        self.slots
+            .drain(..)
+            .filter_map(|s| match s {
+                ActorSlot::Occupied(entry) => Some(entry),
+                ActorSlot::Vacant { .. } => None,
+            })
+            .collect()
+    }
+}
+
+struct ActorExitGuard {
+    table: Rc<RefCell<TrackedActorTable>>,
+    slot: usize,
+    actor_id: ActorId,
+    on_exit: Option<Box<dyn FnOnce(ExitReason)>>,
+    reason: Option<ExitReason>,
+}
+
+impl ActorExitGuard {
+    #[inline]
+    fn finish(mut self, reason: ExitReason) {
+        self.reason = Some(reason);
+    }
+}
+
+impl Drop for ActorExitGuard {
+    fn drop(&mut self) {
+        self.table.borrow_mut().remove(self.slot, self.actor_id);
+        if let Some(cb) = self.on_exit.take() {
+            cb(self.reason.take().unwrap_or(ExitReason::Killed));
+        }
+    }
 }
 
 type EntityInspectFn = Box<dyn Fn(ReplyTo<ActorSysStatus>) -> bool>;
@@ -111,7 +215,7 @@ struct SystemInner {
     id_gen: Rc<ActorIdGenerator>,
     gate: TaskGate,
     runtime: TokioLocalRuntime,
-    actors: Rc<RefCell<BTreeMap<ActorId, TrackedActor>>>,
+    actors: Rc<RefCell<TrackedActorTable>>,
     entity_inspectors: Rc<RefCell<BTreeMap<ActorId, EntityInspectFn>>>,
     shutdown_hooks: RefCell<Vec<SystemActorHandle>>,
     region_observers: RefCell<Vec<RegionObserverFn>>,
@@ -120,7 +224,6 @@ struct SystemInner {
     cached_dead_letter_local: RefCell<Option<DeadLetterHook>>,
     dead_letter_count: Arc<AtomicU64>,
     spawned_actors: Cell<u64>,
-    active_actors: Rc<Cell<usize>>,
     receptionist: LocalReceptionist,
     event_bus: LocalEventBus,
     services: ShardServices,
@@ -171,7 +274,7 @@ impl LocalActorSystem {
                 id_gen: Rc::new(ActorIdGenerator::new(node, shard)),
                 gate,
                 runtime,
-                actors: Rc::new(RefCell::new(BTreeMap::new())),
+                actors: Rc::new(RefCell::new(TrackedActorTable::new())),
                 entity_inspectors: Rc::new(RefCell::new(BTreeMap::new())),
                 shutdown_hooks: RefCell::new(Vec::new()),
                 region_observers: RefCell::new(Vec::new()),
@@ -180,7 +283,6 @@ impl LocalActorSystem {
                 cached_dead_letter_local: RefCell::new(None),
                 dead_letter_count: Arc::new(AtomicU64::new(0)),
                 spawned_actors: Cell::new(0),
-                active_actors: Rc::new(Cell::new(0)),
                 receptionist: LocalReceptionist::new(),
                 event_bus: LocalEventBus::new(),
                 services: ShardServices::new(),
@@ -439,7 +541,7 @@ impl LocalActorSystem {
     pub fn metrics(&self) -> SystemMetrics {
         SystemMetrics {
             spawned_actors: self.inner.spawned_actors.get(),
-            active_actors: self.inner.active_actors.get(),
+            active_actors: self.inner.actors.borrow().active,
             dead_letters: self.inner.dead_letter_count.load(Ordering::Relaxed),
         }
     }
@@ -477,7 +579,7 @@ impl LocalActorSystem {
     ) -> bool {
         {
             let actors = self.inner.actors.borrow();
-            if let Some(entry) = actors.get(&actor_id) {
+            if let Some(entry) = actors.get_by_id(actor_id) {
                 return entry.ops.inspect(reply);
             }
         }
@@ -505,21 +607,22 @@ impl LocalActorSystem {
         let mut total_enqueued = 0u64;
         let mut total_dropped = 0u64;
         let mut top_mailboxes = Vec::new();
-        {
+        let active_actors = {
             let actors = self.inner.actors.borrow();
-            top_mailboxes.reserve(actors.len());
-            for (&actor_id, entry) in actors.iter() {
+            top_mailboxes.reserve(actors.active);
+            for entry in actors.iter() {
                 let mb = entry.ops.metrics();
                 total_queued_messages = total_queued_messages.saturating_add(mb.user_len);
                 total_enqueued = total_enqueued.saturating_add(mb.enqueued_total);
                 total_dropped = total_dropped.saturating_add(mb.dropped_total);
                 top_mailboxes.push(ActorMailboxEntry {
-                    actor_id,
+                    actor_id: entry.id,
                     type_name: entry.type_name,
                     mailbox: mb,
                 });
             }
-        }
+            actors.active
+        };
         top_mailboxes.sort_by_key(|a| core::cmp::Reverse(a.hotness_key()));
         top_mailboxes.truncate(limit);
 
@@ -539,7 +642,7 @@ impl LocalActorSystem {
             node: self.inner.node,
             shard: self.inner.shard,
             spawned_actors: self.inner.spawned_actors.get(),
-            active_actors: self.inner.active_actors.get(),
+            active_actors,
             dead_letters: self.inner.dead_letter_count.load(Ordering::Relaxed),
             total_queued_messages,
             total_enqueued,
@@ -697,14 +800,12 @@ impl LocalActorSystem {
         Some(hook)
     }
 
-    fn track_actor_spawn(&self) -> Rc<Cell<usize>> {
+    #[inline]
+    fn record_actor_spawn(&self, tracked: TrackedActor) -> usize {
         self.inner
             .spawned_actors
             .set(self.inner.spawned_actors.get().saturating_add(1));
-        self.inner
-            .active_actors
-            .set(self.inner.active_actors.get().saturating_add(1));
-        Rc::clone(&self.inner.active_actors)
+        self.inner.actors.borrow_mut().insert(tracked)
     }
 
     /// Creates a [`SupervisorBuilder`] sharing this system's monotonic [`ActorIdGenerator`].
@@ -828,25 +929,29 @@ impl LocalActorSystem {
             let _ = tx_sig.send_system(sig);
         });
 
-        self.inner.actors.borrow_mut().insert(
-            actor_id,
-            TrackedActor {
-                type_name: core::any::type_name::<A>(),
-                ops: Box::new(addr.clone()),
-            },
-        );
-
-        let active_counter = self.track_actor_spawn();
-        let actors_map = Rc::clone(&self.inner.actors);
+        let slot = self.record_actor_spawn(TrackedActor {
+            id: actor_id,
+            type_name: core::any::type_name::<A>(),
+            ops: Box::new(addr.clone()),
+        });
+        let actors_table = Rc::clone(&self.inner.actors);
         let runtime = self.inner.runtime.clone();
         let boundary = StdPanicBoundary::new(config.panic_policy);
         let self_local = Some(addr.clone());
 
         let id_gen = Rc::clone(&self.inner.id_gen);
         let services = self.inner.services.clone();
+        let exit_guard = ActorExitGuard {
+            table: actors_table,
+            slot,
+            actor_id,
+            on_exit: None,
+            reason: None,
+        };
         runtime.spawn_local({
             let runtime = runtime.clone();
             async move {
+                let _exit_guard = exit_guard;
                 let _ = run_actor(
                     actor_id,
                     factory,
@@ -858,10 +963,7 @@ impl LocalActorSystem {
                     boundary,
                     RunnerHooks {
                         on_passivate: None,
-                        on_exit: Some(Box::new(move |_| {
-                            active_counter.set(active_counter.get().saturating_sub(1));
-                            actors_map.borrow_mut().remove(&actor_id);
-                        })),
+                        on_exit: None,
                         id_gen: Some(id_gen),
                         services: Some(services),
                     },
@@ -959,24 +1061,13 @@ impl LocalActorSystem {
             let _ = tx_sig.send_system(sig);
         });
 
-        self.inner.actors.borrow_mut().insert(
-            actor_id,
-            TrackedActor {
-                type_name: core::any::type_name::<A>(),
-                ops: Box::new(addr.clone()),
-            },
-        );
-
-        let active_counter = self.track_actor_spawn();
-        let actors_map = Rc::clone(&self.inner.actors);
+        let slot = self.record_actor_spawn(TrackedActor {
+            id: actor_id,
+            type_name: core::any::type_name::<A>(),
+            ops: Box::new(addr.clone()),
+        });
+        let actors_table = Rc::clone(&self.inner.actors);
         let prev_exit = hooks.on_exit.take();
-        hooks.on_exit = Some(Box::new(move |reason| {
-            active_counter.set(active_counter.get().saturating_sub(1));
-            actors_map.borrow_mut().remove(&actor_id);
-            if let Some(cb) = prev_exit {
-                cb(reason);
-            }
-        }));
         if hooks.id_gen.is_none() {
             hooks.id_gen = Some(Rc::clone(&self.inner.id_gen));
         }
@@ -986,14 +1077,22 @@ impl LocalActorSystem {
 
         let runtime = self.inner.runtime.clone();
         let boundary = StdPanicBoundary::new(config.panic_policy);
+        let exit_guard = ActorExitGuard {
+            table: actors_table,
+            slot,
+            actor_id,
+            on_exit: prev_exit,
+            reason: None,
+        };
 
         runtime.spawn_local({
             let runtime = runtime.clone();
             async move {
-                let _ = run_actor(
+                let reason = run_actor(
                     actor_id, factory, rx, signal_tx, None, config, runtime, boundary, hooks,
                 )
                 .await;
+                exit_guard.finish(reason);
             }
         });
 
@@ -1027,9 +1126,9 @@ impl LocalActorSystem {
     /// Gracefully drains and stops all actors spawned on this system and waits
     /// for [`TaskGate`] to close completely, then runs registered async cleanups.
     pub async fn shutdown(&self) {
-        let tracked = core::mem::take(&mut *self.inner.actors.borrow_mut());
+        let tracked = self.inner.actors.borrow_mut().take_all();
         let hooks = core::mem::take(&mut *self.inner.shutdown_hooks.borrow_mut());
-        for handle in tracked.values() {
+        for handle in &tracked {
             handle.ops.drain_and_stop();
         }
         for handle in &hooks {
@@ -1043,9 +1142,9 @@ impl LocalActorSystem {
     /// [`actor_core::SystemSignal::Kill`] if actors remain stuck, completes
     /// [`TaskGate`] closure, and runs registered async cleanups.
     pub async fn shutdown_timeout(&self, grace_period: Duration) {
-        let tracked = core::mem::take(&mut *self.inner.actors.borrow_mut());
+        let tracked = self.inner.actors.borrow_mut().take_all();
         let hooks = core::mem::take(&mut *self.inner.shutdown_hooks.borrow_mut());
-        for handle in tracked.values() {
+        for handle in &tracked {
             handle.ops.drain_and_stop();
         }
         for handle in &hooks {
@@ -1056,7 +1155,7 @@ impl LocalActorSystem {
             .await
             .is_err()
         {
-            for handle in tracked.values() {
+            for handle in &tracked {
                 handle.ops.kill();
             }
             for handle in &hooks {
@@ -1070,9 +1169,9 @@ impl LocalActorSystem {
     /// Sends [`actor_core::SystemSignal::Kill`] to every tracked actor immediately,
     /// waits for their tasks to exit, and runs registered async cleanups.
     pub async fn kill_all(&self) {
-        let tracked = core::mem::take(&mut *self.inner.actors.borrow_mut());
+        let tracked = self.inner.actors.borrow_mut().take_all();
         let hooks = core::mem::take(&mut *self.inner.shutdown_hooks.borrow_mut());
-        for handle in tracked.values() {
+        for handle in &tracked {
             handle.ops.kill();
         }
         for handle in &hooks {

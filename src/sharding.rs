@@ -22,7 +22,7 @@ use actor_core::{
 use crate::{
     actor_ref::ActorRef,
     runtime::{TokioLocalRuntime, tokio_timeout},
-    sync_loom::RwLock,
+    sync_loom::{AtomicU64, Ordering, RwLock},
     system::LocalActorSystem,
 };
 
@@ -281,7 +281,461 @@ impl<Id> LruList<Id> {
     }
 }
 
-type ActiveDirectory<Id, M> = Arc<RwLock<BTreeMap<Id, ActorRef<M>>>>;
+static NEXT_DIRECTORY_UID: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
+struct ActiveDirectoryInner<Id, M> {
+    uid: u64,
+    /// Monotonically bumped while holding `routes.write()` whenever any entry
+    /// is removed or cleared. Stays read-only in shared L1 on warm lookups.
+    epoch: AtomicU64,
+    routes: RwLock<BTreeMap<Id, ActorRef<M>>>,
+}
+
+impl<Id: Ord, M> ActiveDirectoryInner<Id, M> {
+    fn new() -> Self {
+        Self {
+            uid: NEXT_DIRECTORY_UID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            epoch: AtomicU64::new(1),
+            routes: RwLock::new(BTreeMap::new()),
+        }
+    }
+
+    #[inline]
+    fn insert(&self, id: Id, addr: ActorRef<M>) {
+        let mut guard = self.routes.write().unwrap_or_else(|e| e.into_inner());
+        if guard.insert(id, addr).is_some() {
+            self.epoch.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    #[inline]
+    fn remove(&self, id: &Id) {
+        let mut guard = self.routes.write().unwrap_or_else(|e| e.into_inner());
+        if guard.remove(id).is_some() {
+            self.epoch.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    #[inline]
+    fn clear(&self) {
+        let mut guard = self.routes.write().unwrap_or_else(|e| e.into_inner());
+        if !guard.is_empty() {
+            guard.clear();
+            self.epoch.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    #[inline]
+    fn read_with_epoch(&self, id: &Id) -> (u64, Option<ActorRef<M>>) {
+        let guard = self.routes.read().unwrap_or_else(|e| e.into_inner());
+        let ep = self.epoch.load(Ordering::Acquire);
+        let addr = guard.get(id).cloned();
+        (ep, addr)
+    }
+}
+
+type ActiveDirectory<Id, M> = Arc<ActiveDirectoryInner<Id, M>>;
+
+enum CacheTryDeliver<M> {
+    Delivered,
+    Full { addr: ActorRef<M>, msg: M },
+    Unavailable,
+    Miss(M),
+}
+
+#[cfg(not(loom))]
+mod route_cache {
+    use std::{any::Any, cell::RefCell, collections::BTreeMap};
+
+    use actor_core::TrySendError;
+
+    use super::{ActiveDirectory, ActorRef, CacheTryDeliver, Ordering};
+
+    const MAX_CACHED_SLOTS_PER_THREAD: usize = 16;
+    const MAX_CACHED_ENTITIES_PER_SLOT: usize = 4096;
+
+    struct TypedSlotCache<Id, M> {
+        epoch: u64,
+        routes: BTreeMap<Id, ActorRef<M>>,
+    }
+
+    struct ThreadRouteCache {
+        uids: [u64; MAX_CACHED_SLOTS_PER_THREAD],
+        caches: [Option<Box<dyn Any>>; MAX_CACHED_SLOTS_PER_THREAD],
+        len: usize,
+        next_evict: usize,
+    }
+
+    impl ThreadRouteCache {
+        const fn new() -> Self {
+            Self {
+                uids: [0; MAX_CACHED_SLOTS_PER_THREAD],
+                caches: [const { None }; MAX_CACHED_SLOTS_PER_THREAD],
+                len: 0,
+                next_evict: 0,
+            }
+        }
+
+        #[inline(always)]
+        fn find_pos(&self, uid: u64) -> Option<usize> {
+            let len = self.len;
+            let mut i = 0;
+            while i < len {
+                if self.uids[i] == uid {
+                    return Some(i);
+                }
+                i += 1;
+            }
+            None
+        }
+    }
+
+    thread_local! {
+        static CACHE: RefCell<ThreadRouteCache> = const { RefCell::new(ThreadRouteCache::new()) };
+    }
+
+    enum MissKind<M> {
+        NotFound(M),
+        StaleEpoch(M),
+        ClosedEntry(M),
+    }
+
+    enum FastOutcome<M> {
+        Done(CacheTryDeliver<M>),
+        Miss(MissKind<M>),
+    }
+
+    #[inline]
+    pub(super) fn try_deliver<Id, M>(
+        dir: &ActiveDirectory<Id, M>,
+        entity_id: &Id,
+        msg: M,
+    ) -> CacheTryDeliver<M>
+    where
+        Id: Ord + Clone + 'static,
+        M: Send + 'static,
+    {
+        let cur_epoch = dir.epoch.load(Ordering::Acquire);
+        let mut msg_slot = Some(msg);
+        let fast = CACHE
+            .try_with(|cell| {
+                let msg = msg_slot.take().expect("try_with invokes closure once");
+                let Ok(tc) = cell.try_borrow() else {
+                    return FastOutcome::Miss(MissKind::NotFound(msg));
+                };
+                let Some(pos) = tc.find_pos(dir.uid) else {
+                    return FastOutcome::Miss(MissKind::NotFound(msg));
+                };
+                let Some(typed) = tc.caches[pos]
+                    .as_deref()
+                    .and_then(|c| c.downcast_ref::<TypedSlotCache<Id, M>>())
+                else {
+                    return FastOutcome::Miss(MissKind::NotFound(msg));
+                };
+                if typed.epoch != cur_epoch {
+                    return FastOutcome::Miss(MissKind::StaleEpoch(msg));
+                }
+                let Some(addr) = typed.routes.get(entity_id) else {
+                    return FastOutcome::Miss(MissKind::NotFound(msg));
+                };
+                match addr.try_tell(msg) {
+                    Ok(()) => FastOutcome::Done(CacheTryDeliver::Delivered),
+                    Err(TrySendError::Full(m)) => FastOutcome::Done(CacheTryDeliver::Full {
+                        addr: addr.clone(),
+                        msg: m,
+                    }),
+                    Err(TrySendError::Closed(m)) => FastOutcome::Miss(MissKind::ClosedEntry(m)),
+                    Err(TrySendError::Unavailable) => {
+                        FastOutcome::Done(CacheTryDeliver::Unavailable)
+                    }
+                }
+            })
+            .unwrap_or_else(|_| {
+                FastOutcome::Miss(MissKind::NotFound(
+                    msg_slot.take().expect("closure not invoked on AccessError"),
+                ))
+            });
+
+        match fast {
+            FastOutcome::Done(outcome) => outcome,
+            FastOutcome::Miss(miss) => try_deliver_miss(dir, entity_id, cur_epoch, miss),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn try_deliver_miss<Id, M>(
+        dir: &ActiveDirectory<Id, M>,
+        entity_id: &Id,
+        cur_epoch: u64,
+        miss: MissKind<M>,
+    ) -> CacheTryDeliver<M>
+    where
+        Id: Ord + Clone + 'static,
+        M: Send + 'static,
+    {
+        let msg = match miss {
+            MissKind::NotFound(m) => m,
+            MissKind::StaleEpoch(m) => {
+                clear_slot_epoch::<Id, M>(dir.uid, cur_epoch);
+                m
+            }
+            MissKind::ClosedEntry(m) => {
+                remove_cached_entry::<Id, M>(dir.uid, entity_id);
+                return CacheTryDeliver::Miss(m);
+            }
+        };
+
+        // Cache miss: read authoritative directory under RwLock (outside TLS borrow).
+        let (ep, fetched) = dir.read_with_epoch(entity_id);
+        let Some(addr) = fetched else {
+            return CacheTryDeliver::Miss(msg);
+        };
+
+        match addr.try_tell(msg) {
+            Ok(()) => {
+                insert_cached(dir.uid, ep, entity_id.clone(), addr);
+                CacheTryDeliver::Delivered
+            }
+            Err(TrySendError::Full(m)) => {
+                insert_cached(dir.uid, ep, entity_id.clone(), addr.clone());
+                CacheTryDeliver::Full { addr, msg: m }
+            }
+            Err(TrySendError::Closed(m)) => CacheTryDeliver::Miss(m),
+            Err(TrySendError::Unavailable) => CacheTryDeliver::Unavailable,
+        }
+    }
+
+    #[inline]
+    pub(super) fn resolve<Id, M>(
+        dir: &ActiveDirectory<Id, M>,
+        entity_id: &Id,
+    ) -> Option<ActorRef<M>>
+    where
+        Id: Ord + Clone + 'static,
+        M: Send + 'static,
+    {
+        enum ResolveFast<M> {
+            Hit(ActorRef<M>),
+            NotFound,
+            StaleEpoch,
+            ClosedEntry,
+        }
+
+        let cur_epoch = dir.epoch.load(Ordering::Acquire);
+        let fast = CACHE
+            .try_with(|cell| {
+                let Ok(tc) = cell.try_borrow() else {
+                    return ResolveFast::NotFound;
+                };
+                let Some(pos) = tc.find_pos(dir.uid) else {
+                    return ResolveFast::NotFound;
+                };
+                let Some(typed) = tc.caches[pos]
+                    .as_deref()
+                    .and_then(|c| c.downcast_ref::<TypedSlotCache<Id, M>>())
+                else {
+                    return ResolveFast::NotFound;
+                };
+                if typed.epoch != cur_epoch {
+                    return ResolveFast::StaleEpoch;
+                }
+                let Some(addr) = typed.routes.get(entity_id) else {
+                    return ResolveFast::NotFound;
+                };
+                if addr.is_closed() {
+                    return ResolveFast::ClosedEntry;
+                }
+                ResolveFast::Hit(addr.clone())
+            })
+            .unwrap_or(ResolveFast::NotFound);
+
+        match fast {
+            ResolveFast::Hit(addr) => Some(addr),
+            ResolveFast::NotFound => resolve_miss(dir, entity_id, cur_epoch, false, false),
+            ResolveFast::StaleEpoch => resolve_miss(dir, entity_id, cur_epoch, true, false),
+            ResolveFast::ClosedEntry => resolve_miss(dir, entity_id, cur_epoch, false, true),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn resolve_miss<Id, M>(
+        dir: &ActiveDirectory<Id, M>,
+        entity_id: &Id,
+        cur_epoch: u64,
+        stale_epoch: bool,
+        closed_entry: bool,
+    ) -> Option<ActorRef<M>>
+    where
+        Id: Ord + Clone + 'static,
+        M: Send + 'static,
+    {
+        if stale_epoch {
+            clear_slot_epoch::<Id, M>(dir.uid, cur_epoch);
+        } else if closed_entry {
+            remove_cached_entry::<Id, M>(dir.uid, entity_id);
+        }
+
+        let (ep, fetched) = dir.read_with_epoch(entity_id);
+        if let Some(addr) = fetched
+            && !addr.is_closed()
+        {
+            insert_cached(dir.uid, ep, entity_id.clone(), addr.clone());
+            return Some(addr);
+        }
+        None
+    }
+
+    #[inline]
+    pub(super) fn evict_slot(uid: u64) {
+        let _ = CACHE.try_with(|cell| {
+            if let Ok(mut tc) = cell.try_borrow_mut()
+                && let Some(pos) = tc.find_pos(uid)
+            {
+                let last = tc.len - 1;
+                if pos != last {
+                    tc.uids[pos] = tc.uids[last];
+                    tc.caches[pos] = tc.caches[last].take();
+                } else {
+                    tc.caches[last] = None;
+                }
+                tc.uids[last] = 0;
+                tc.len = last;
+            }
+        });
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn clear_slot_epoch<Id, M>(uid: u64, new_epoch: u64)
+    where
+        Id: Ord + 'static,
+        M: 'static,
+    {
+        let _ = CACHE.try_with(|cell| {
+            if let Ok(mut tc) = cell.try_borrow_mut()
+                && let Some(pos) = tc.find_pos(uid)
+                && let Some(typed) = tc.caches[pos]
+                    .as_deref_mut()
+                    .and_then(|c| c.downcast_mut::<TypedSlotCache<Id, M>>())
+                && typed.epoch < new_epoch
+            {
+                typed.routes.clear();
+                typed.epoch = new_epoch;
+            }
+        });
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn remove_cached_entry<Id, M>(uid: u64, entity_id: &Id)
+    where
+        Id: Ord + 'static,
+        M: 'static,
+    {
+        let _ = CACHE.try_with(|cell| {
+            if let Ok(mut tc) = cell.try_borrow_mut()
+                && let Some(pos) = tc.find_pos(uid)
+                && let Some(typed) = tc.caches[pos]
+                    .as_deref_mut()
+                    .and_then(|c| c.downcast_mut::<TypedSlotCache<Id, M>>())
+            {
+                typed.routes.remove(entity_id);
+            }
+        });
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn insert_cached<Id, M>(uid: u64, epoch: u64, entity_id: Id, addr: ActorRef<M>)
+    where
+        Id: Ord + 'static,
+        M: 'static,
+    {
+        let _ = CACHE.try_with(|cell| {
+            let Ok(mut tc) = cell.try_borrow_mut() else {
+                return;
+            };
+            if let Some(pos) = tc.find_pos(uid) {
+                if let Some(typed) = tc.caches[pos]
+                    .as_deref_mut()
+                    .and_then(|c| c.downcast_mut::<TypedSlotCache<Id, M>>())
+                {
+                    if epoch < typed.epoch {
+                        return;
+                    }
+                    if typed.epoch != epoch || typed.routes.len() >= MAX_CACHED_ENTITIES_PER_SLOT {
+                        typed.routes.clear();
+                        typed.epoch = epoch;
+                    }
+                    typed.routes.insert(entity_id, addr);
+                }
+                return;
+            }
+            let mut routes = BTreeMap::new();
+            routes.insert(entity_id, addr);
+            let boxed: Box<dyn Any> = Box::new(TypedSlotCache { epoch, routes });
+            if tc.len < MAX_CACHED_SLOTS_PER_THREAD {
+                let idx = tc.len;
+                tc.uids[idx] = uid;
+                tc.caches[idx] = Some(boxed);
+                tc.len += 1;
+            } else {
+                let idx = tc.next_evict % MAX_CACHED_SLOTS_PER_THREAD;
+                tc.next_evict = tc.next_evict.wrapping_add(1);
+                tc.uids[idx] = uid;
+                tc.caches[idx] = Some(boxed);
+            }
+        });
+    }
+}
+
+#[cfg(loom)]
+mod route_cache {
+    use actor_core::TrySendError;
+
+    use super::{ActiveDirectory, ActorRef, CacheTryDeliver};
+
+    #[inline]
+    pub(super) fn try_deliver<Id, M>(
+        dir: &ActiveDirectory<Id, M>,
+        entity_id: &Id,
+        msg: M,
+    ) -> CacheTryDeliver<M>
+    where
+        Id: Ord + Clone + 'static,
+        M: Send + 'static,
+    {
+        let (_, fetched) = dir.read_with_epoch(entity_id);
+        let Some(addr) = fetched else {
+            return CacheTryDeliver::Miss(msg);
+        };
+        match addr.try_tell(msg) {
+            Ok(()) => CacheTryDeliver::Delivered,
+            Err(TrySendError::Full(m)) => CacheTryDeliver::Full { addr, msg: m },
+            Err(TrySendError::Closed(m)) => CacheTryDeliver::Miss(m),
+            Err(TrySendError::Unavailable) => CacheTryDeliver::Unavailable,
+        }
+    }
+
+    #[inline]
+    pub(super) fn resolve<Id, M>(
+        dir: &ActiveDirectory<Id, M>,
+        entity_id: &Id,
+    ) -> Option<ActorRef<M>>
+    where
+        Id: Ord + Clone + 'static,
+        M: Send + 'static,
+    {
+        let (_, fetched) = dir.read_with_epoch(entity_id);
+        fetched.filter(|addr| !addr.is_closed())
+    }
+
+    #[inline]
+    pub(super) fn evict_slot(_uid: u64) {}
+}
 
 enum EntitySlot<M> {
     Active {
@@ -331,30 +785,21 @@ where
         if !self.closing
             && let Some(routes) = &self.active_routes
         {
-            routes
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(id, addr);
+            routes.insert(id, addr);
         }
     }
 
     #[inline]
     fn remove_active_route(&self, id: &Id) {
         if let Some(routes) = &self.active_routes {
-            routes
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(id);
+            routes.remove(id);
         }
     }
 
     #[inline]
     fn clear_active_routes(&self) {
         if let Some(routes) = &self.active_routes {
-            routes
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .clear();
+            routes.clear();
         }
     }
 
@@ -977,7 +1422,7 @@ where
     F: Fn(&Id) -> A + 'static,
 {
     let active_routes = if config.effective_max_entities().is_none() {
-        Some(Arc::new(RwLock::new(BTreeMap::new())))
+        Some(Arc::new(ActiveDirectoryInner::new()))
     } else {
         None
     };
@@ -1261,24 +1706,18 @@ where
         };
 
         if let Some(routes) = &slot.active_routes {
-            let cached_addr = {
-                let guard = routes.read().unwrap_or_else(|e| e.into_inner());
-                guard.get(&entity_id).cloned()
-            };
-            if let Some(addr) = cached_addr {
-                match addr.try_tell(msg) {
+            match route_cache::try_deliver(routes, &entity_id, msg) {
+                CacheTryDeliver::Delivered => return Ok(()),
+                CacheTryDeliver::Full { addr, msg: m } => match addr.tell(m).await {
                     Ok(()) => return Ok(()),
-                    Err(TrySendError::Full(m)) => match addr.tell(m).await {
-                        Ok(()) => return Ok(()),
-                        Err(SendError::Closed(m)) => {
-                            msg = m;
-                        }
-                        Err(SendError::Unavailable) => return Err(ShardError::Unavailable),
-                    },
-                    Err(TrySendError::Closed(m)) => {
+                    Err(SendError::Closed(m)) => {
                         msg = m;
                     }
-                    Err(TrySendError::Unavailable) => return Err(ShardError::Unavailable),
+                    Err(SendError::Unavailable) => return Err(ShardError::Unavailable),
+                },
+                CacheTryDeliver::Unavailable => return Err(ShardError::Unavailable),
+                CacheTryDeliver::Miss(m) => {
+                    msg = m;
                 }
             }
         }
@@ -1348,18 +1787,12 @@ where
         };
 
         if let Some(routes) = &slot.active_routes {
-            let cached_addr = {
-                let guard = routes.read().unwrap_or_else(|e| e.into_inner());
-                guard.get(&entity_id).cloned()
-            };
-            if let Some(addr) = cached_addr {
-                match addr.try_tell(msg) {
-                    Ok(()) => return Ok(()),
-                    Err(TrySendError::Full(m)) => return Err(ShardError::Full(m)),
-                    Err(TrySendError::Closed(m)) => {
-                        msg = m;
-                    }
-                    Err(TrySendError::Unavailable) => return Err(ShardError::Unavailable),
+            match route_cache::try_deliver(routes, &entity_id, msg) {
+                CacheTryDeliver::Delivered => return Ok(()),
+                CacheTryDeliver::Full { msg: m, .. } => return Err(ShardError::Full(m)),
+                CacheTryDeliver::Unavailable => return Err(ShardError::Unavailable),
+                CacheTryDeliver::Miss(m) => {
+                    msg = m;
                 }
             }
         }
@@ -1401,16 +1834,10 @@ where
             });
         };
 
-        if let Some(routes) = &slot.active_routes {
-            let cached_addr = {
-                let guard = routes.read().unwrap_or_else(|e| e.into_inner());
-                guard.get(&entity_id).cloned()
-            };
-            if let Some(addr) = cached_addr
-                && !addr.is_closed()
-            {
-                return Ok(addr);
-            }
+        if let Some(routes) = &slot.active_routes
+            && let Some(addr) = route_cache::resolve(routes, &entity_id)
+        {
+            return Ok(addr);
         }
 
         match slot
@@ -1435,10 +1862,7 @@ where
             });
         };
         if let Some(routes) = &slot.active_routes {
-            routes
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&entity_id);
+            routes.remove(&entity_id);
         }
         slot.coord
             .try_tell(ShardCommand::Passivate { id: entity_id })
@@ -1457,8 +1881,14 @@ where
     }
 
     async fn shutdown_shard(&self, shard: ShardId) {
-        if let Some(coord) = self.shard_coord(shard) {
-            let _ = coord.ask(|reply| ShardCommand::Shutdown { reply }).await;
+        if let Some(slot) = self.shard_slot(shard) {
+            let _ = slot
+                .coord
+                .ask(|reply| ShardCommand::Shutdown { reply })
+                .await;
+            if let Some(routes) = &slot.active_routes {
+                route_cache::evict_slot(routes.uid);
+            }
         }
     }
 }
