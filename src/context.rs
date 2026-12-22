@@ -1,50 +1,29 @@
-//! Tokio extensions for [`ActorContext`], [`PersistContext`], [`FsmContext`],
-//! [`StateContext`], and [`FnContext`] (cross-shard `self_ref`, watching,
-//! bidirectional linking, child spawning, and `spawn_blocking` offload).
-
-use std::{rc::Rc, sync::Arc};
+//! Tokio-specific extensions for [`ActorContext`], [`PersistContext`], [`FsmContext`],
+//! [`StateContext`], and [`FnContext`] delegating cross-shard messaging to [`actor_core`]
+//! and adding `tokio::task::spawn_blocking` offload helpers.
 
 use actor_core::{
     Actor, ActorConfig, ActorContext, DurableStateActor, FnContext, FsmContext, LinkHandle,
-    PersistContext, PersistentActor, ReplyTo, SignalSender, StateContext, StateMachineActor,
-    SystemSignal, TimerHandle, WatcherId, shared_mailbox,
+    PersistContext, PersistentActor, SharedContextExt, SharedFnContextExt, SharedFsmContextExt,
+    SharedPersistContextExt, SharedStateContextExt, StateContext, StateMachineActor, TimerHandle,
+    WatcherId,
 };
 
 use crate::{
     actor_ref::ActorRef,
     blocking::{BlockingError, run_blocking_catch},
+    runtime::TokioAmbient,
 };
 
-struct UnwatchOnDrop<M: Send + 'static> {
-    target: ActorRef<M>,
-    watcher_id: WatcherId,
-    active: bool,
-}
-
-impl<M: Send + 'static> UnwatchOnDrop<M> {
-    fn disarm(&mut self) {
-        self.active = false;
-    }
-}
-
-impl<M: Send + 'static> Drop for UnwatchOnDrop<M> {
-    fn drop(&mut self) {
-        if self.active {
-            let _ = self.target.unwatch(self.watcher_id);
-        }
-    }
-}
-
 /// Extension trait adding cross-shard [`ActorRef`] self-addressing, monitoring,
-/// bidirectional linking, shared child spawning, and blocking offload onto [`ActorContext`].
+/// bidirectional linking, and blocking offload onto [`ActorContext`].
 pub trait TokioContextExt<A: Actor> {
     /// Returns this actor's cross-shard [`ActorRef<A::Msg>`] if backed by a `SharedMailbox`.
     fn self_ref(&self) -> Option<ActorRef<A::Msg>>
     where
         A::Msg: Send;
 
-    /// Monitors a cross-shard `target` actor, delivering [`actor_core::Signal::Down`]
-    /// to this actor's [`Actor::on_signal`] when `target` terminates (or immediately if dead).
+    /// Monitors a cross-shard `target` actor, delivering `Signal::Down` on termination.
     fn watch<M: Send + 'static>(&mut self, target: &ActorRef<M>) -> WatcherId;
 
     /// Stops monitoring `target` using the [`WatcherId`] returned by [`Self::watch`].
@@ -53,33 +32,28 @@ pub trait TokioContextExt<A: Actor> {
     /// Establishes a bidirectional Erlang/OTP link with a cross-shard `target` actor.
     fn link<M: Send + 'static>(&mut self, target: &ActorRef<M>) -> LinkHandle;
 
-    /// Spawns a cross-shard-reachable child actor (`ActorRef<C::Msg>`) owned by this parent.
+    /// Spawns a cross-shard-reachable child actor owned by this parent using default [`ActorConfig`].
     fn spawn_child_shared<C, F>(&mut self, factory: F) -> ActorRef<C::Msg>
     where
         C: Actor,
         C::Msg: Send,
         F: FnMut() -> C + 'static;
 
-    /// Spawns a cross-shard-reachable child actor (`ActorRef<C::Msg>`) with explicit [`ActorConfig`].
-    fn spawn_child_shared_with<C, F>(
-        &mut self,
-        config: ActorConfig,
-        factory: F,
-    ) -> ActorRef<C::Msg>
+    /// Spawns a cross-shard-reachable child actor owned by this parent with explicit [`ActorConfig`].
+    fn spawn_child_shared_with<C, F>(&mut self, config: ActorConfig, factory: F) -> ActorRef<C::Msg>
     where
         C: Actor,
         C::Msg: Send,
         F: FnMut() -> C + 'static;
 
-    /// Runs blocking closure `work` on Tokio's blocking pool and pipes its mapped result back
-    /// into this actor's mailbox (silently skipping delivery if the blocking task panicked/cancelled).
+    /// Runs blocking closure `work` via `tokio::task::spawn_blocking` and pipes its mapped result back.
     fn pipe_blocking<F, T, Map>(&mut self, work: F, map: Map) -> TimerHandle
     where
         F: FnOnce() -> T + Send + 'static,
         T: Send + 'static,
         Map: FnOnce(T) -> A::Msg + 'static;
 
-    /// Panic-safe variant of [`Self::pipe_blocking`] delivering `Result<T, BlockingError>` to `map`.
+    /// Panic-safe variant of [`Self::pipe_blocking`] catching blocking-pool panics.
     fn pipe_blocking_catch<F, T, Map>(&mut self, work: F, map: Map) -> TimerHandle
     where
         F: FnOnce() -> T + Send + 'static,
@@ -117,117 +91,42 @@ impl<A: Actor> TokioContextExt<A> for ActorContext<A> {
     where
         A::Msg: Send,
     {
-        self.self_shared_tx().map(ActorRef::new)
+        SharedContextExt::<A, TokioAmbient>::self_ref_shared(self)
     }
 
+    #[inline]
     fn watch<M: Send + 'static>(&mut self, target: &ActorRef<M>) -> WatcherId {
-        if let Some(send_tx) = self.send_signal_sender() {
-            let tx = Arc::clone(send_tx);
-            return target.watch_with(Box::new(move |event| {
-                tx(SystemSignal::Down(event));
-            }));
-        }
-
-        let (tx, rx) = ReplyTo::channel();
-        let watcher_id = target.watch_with(Box::new(move |event| {
-            let _ = tx.send(event);
-        }));
-        let local_sig = Rc::clone(self.signal_sender());
-        let mut guard = UnwatchOnDrop {
-            target: target.clone(),
-            watcher_id,
-            active: true,
-        };
-        self.spawn_linked(async move {
-            if let Ok(event) = rx.await {
-                guard.disarm();
-                local_sig(SystemSignal::Down(event));
-            }
-        });
-        watcher_id
+        SharedContextExt::<A, TokioAmbient>::watch_shared(self, target)
     }
 
     #[inline]
     fn unwatch<M: Send + 'static>(&self, target: &ActorRef<M>, watcher_id: WatcherId) -> bool {
-        target.unwatch(watcher_id)
+        SharedContextExt::<A, TokioAmbient>::unwatch_shared(self, target, watcher_id)
     }
 
+    #[inline]
     fn link<M: Send + 'static>(&mut self, target: &ActorRef<M>) -> LinkHandle {
-        let watcher_id = if let Some(send_tx) = self.send_signal_sender() {
-            let tx = Arc::clone(send_tx);
-            target.watch_with(Box::new(move |event| {
-                tx(SystemSignal::Exit(event));
-            }))
-        } else {
-            let (tx, rx) = ReplyTo::channel();
-            let id = target.watch_with(Box::new(move |event| {
-                let _ = tx.send(event);
-            }));
-            let local_sig = Rc::clone(self.signal_sender());
-            let mut guard = UnwatchOnDrop {
-                target: target.clone(),
-                watcher_id: id,
-                active: true,
-            };
-            self.spawn_linked(async move {
-                if let Ok(event) = rx.await {
-                    guard.disarm();
-                    local_sig(SystemSignal::Exit(event));
-                }
-            });
-            id
-        };
-
-        let target_notify = target.clone();
-        let target_unwatch = target.clone();
-        self.register_peer_link(
-            Box::new(move |event| {
-                let _ = target_notify.send_system(SystemSignal::Exit(event));
-            }),
-            Box::new(move || {
-                let _ = target_unwatch.unwatch(watcher_id);
-            }),
-        )
+        SharedContextExt::<A, TokioAmbient>::link_shared(self, target)
     }
 
+    #[inline]
     fn spawn_child_shared<C, F>(&mut self, factory: F) -> ActorRef<C::Msg>
     where
         C: Actor,
         C::Msg: Send,
         F: FnMut() -> C + 'static,
     {
-        self.spawn_child_shared_with(ActorConfig::default(), factory)
+        SharedContextExt::<A, TokioAmbient>::spawn_child_shared_actor(self, factory)
     }
 
+    #[inline]
     fn spawn_child_shared_with<C, F>(&mut self, config: ActorConfig, factory: F) -> ActorRef<C::Msg>
     where
         C: Actor,
         C::Msg: Send,
         F: FnMut() -> C + 'static,
     {
-        let child_id = self.next_child_id();
-        let (tx, rx) = shared_mailbox::<C::Msg>(child_id, config.mailbox);
-        let child_ref = ActorRef::new(tx.clone());
-        let stop_ref = child_ref.clone();
-        let kill_ref = child_ref.clone();
-        let signal_tx: SignalSender = Rc::new(move |sig| {
-            let _ = tx.send_system(sig);
-        });
-        self.spawn_child_with_mailbox(
-            child_id,
-            config,
-            rx,
-            signal_tx,
-            None,
-            Box::new(move || {
-                let _ = stop_ref.drain_and_stop();
-            }),
-            Box::new(move || {
-                let _ = kill_ref.kill();
-            }),
-            factory,
-        );
-        child_ref
+        SharedContextExt::<A, TokioAmbient>::spawn_child_shared_actor_with(self, config, factory)
     }
 
     fn pipe_blocking<F, T, Map>(&mut self, work: F, map: Map) -> TimerHandle
@@ -298,7 +197,7 @@ impl<P: PersistentActor> TokioPersistContextExt<P> for PersistContext<'_, P> {
     where
         P::Command: Send,
     {
-        self.self_shared_tx().map(ActorRef::new)
+        SharedPersistContextExt::<P, TokioAmbient>::self_ref_shared(self)
     }
 }
 
@@ -316,7 +215,7 @@ impl<F: StateMachineActor> TokioFsmContextExt<F> for FsmContext<'_, F> {
     where
         F::Msg: Send,
     {
-        self.self_shared_tx().map(ActorRef::new)
+        SharedFsmContextExt::<F, TokioAmbient>::self_ref_shared(self)
     }
 }
 
@@ -328,7 +227,7 @@ pub trait TokioStateContextExt<D: DurableStateActor> {
     where
         D::Msg: Send;
 
-    /// Offloads blocking `work` onto Tokio's blocking pool and pipes the mapped result back.
+    /// Offloads blocking `work` via `tokio::task::spawn_blocking` and pipes the mapped result back.
     fn pipe_blocking<F, T, Map>(&mut self, work: F, map: Map) -> TimerHandle
     where
         F: FnOnce() -> T + Send + 'static,
@@ -361,7 +260,7 @@ impl<D: DurableStateActor> TokioStateContextExt<D> for StateContext<'_, D> {
     where
         D::Msg: Send,
     {
-        self.self_shared_tx().map(ActorRef::new)
+        SharedStateContextExt::<D, TokioAmbient>::self_ref_shared(self)
     }
 
     fn pipe_blocking<F, T, Map>(&mut self, work: F, map: Map) -> TimerHandle
@@ -412,7 +311,7 @@ pub trait TokioFnContextExt<M: 'static> {
     where
         M: Send;
 
-    /// Offloads blocking `work` onto Tokio's blocking pool and pipes the mapped result back.
+    /// Offloads blocking `work` via `tokio::task::spawn_blocking` and pipes the mapped result back.
     fn pipe_blocking<F, T, Map>(&mut self, work: F, map: Map) -> TimerHandle
     where
         F: FnOnce() -> T + Send + 'static,
@@ -445,7 +344,7 @@ impl<M: 'static> TokioFnContextExt<M> for FnContext<'_, M> {
     where
         M: Send,
     {
-        self.self_shared_tx().map(ActorRef::new)
+        SharedFnContextExt::<M, TokioAmbient>::self_ref_shared(self)
     }
 
     fn pipe_blocking<F, T, Map>(&mut self, work: F, map: Map) -> TimerHandle

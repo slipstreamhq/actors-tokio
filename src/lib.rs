@@ -38,7 +38,6 @@ pub mod sharding;
 #[cfg(feature = "stream")]
 pub mod stream;
 pub mod supervisor;
-mod sync_loom;
 pub mod system;
 pub mod testkit;
 #[cfg(feature = "tls")]
@@ -61,7 +60,7 @@ pub use crate::{
     pool::{PoolConfig, PoolRouter},
     pubsub::EventBus,
     receptionist::{GroupRouter, Receptionist},
-    runtime::{TaskGate, TokioLocalRuntime, TokioSleepFuture},
+    runtime::{TaskGate, TokioAmbient, TokioLocalRuntime, TokioSleepFuture},
     sharded::{ShardedObserverHandle, ShardedSystem, ShardedSystemBuilder},
     sharding::{
         DirectShardTransport, ShardEndpoint, ShardRegion, ShardTransport, spawn_shard_endpoint,
@@ -82,14 +81,15 @@ pub use actor_core::SharedCancelHandle;
 #[cfg(feature = "cluster")]
 pub use crate::remote::{
     AsyncFrameRead, AsyncFrameWrite, BootstrapConfig, ClusterConfig, ClusterError,
-    ClusterGroupRouter, ClusterMetrics, ClusterNode, ClusterObserverHandle, ClusterPublisher,
-    ClusterSingleton, ClusterSingletonConfig, ClusterTransport, ClusteredShardRegion,
-    DEFAULT_SEED_DISCOVERY_INTERVAL, DnsSeedDiscovery, FixedTabletPartitioner, FrameReader,
-    GossipRingTopologyProvider, LocalWalTabletTransfer, MAX_CRDT_KEYS_PER_NODE,
-    MAX_DISCOVERED_SEEDS, NoopTabletStateTransfer, RaftClusterConfig, RaftTopologyProvider,
-    RemoteIoError, RemoteLinkHandle, RemoteShardTransport, SbrPolicy, SeedDiscovery,
-    ShutdownSignal, StaticSeedDiscovery, StaticTopologyProvider, TabletExportFuture,
-    TabletImportFuture, TabletStateTransfer, TcpKeepalive, singleton_tablet_id,
+    ClusterGroupRouter, ClusterIoError, ClusterIoErrorKind, ClusterMetrics, ClusterNode,
+    ClusterObserverHandle, ClusterPublisher, ClusterSingleton, ClusterSingletonConfig,
+    ClusterTransport, ClusteredShardRegion, DEFAULT_SEED_DISCOVERY_INTERVAL, DnsSeedDiscovery,
+    FixedTabletPartitioner, FrameReader, GossipRingTopologyProvider, LocalWalTabletTransfer,
+    MAX_CRDT_KEYS_PER_NODE, MAX_DISCOVERED_SEEDS, NoopTabletStateTransfer, RaftClusterConfig,
+    RaftTopologyProvider, RemoteIoError, RemoteLinkHandle, RemoteShardTransport, SbrPolicy,
+    SeedDiscovery, ShutdownSignal, StaticSeedDiscovery, StaticTopologyProvider, TabletExportFuture,
+    TabletImportFuture, TabletStateTransfer, TcpKeepalive, TokioClusterDriver,
+    TokioRaftStateStorage, singleton_tablet_id,
 };
 
 #[cfg(feature = "tls")]

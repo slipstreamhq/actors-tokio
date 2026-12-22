@@ -1,160 +1,27 @@
-//! Configuration, error types, and metrics for Tokio cluster nodes.
+//! Configuration and transport selection for Tokio [`crate::remote::ClusterNode`].
 
-use core::{fmt, time::Duration};
-use std::{
-    collections::BTreeMap,
-    io,
-    net::SocketAddr,
-    sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
+use core::time::Duration;
+use std::{collections::BTreeMap, net::SocketAddr, sync::Arc};
+
+pub use actor_core::cluster::{
+    ClusterError, ClusterIoError, ClusterIoErrorKind, ClusterMetrics, TcpKeepalive,
 };
-
-use actor_core::{DEFAULT_REMOTE_MAX_FRAME_BYTES, DowningPolicy, NodeEpoch, NodeId, SwimConfig};
-
-use crate::remote::discovery::{
-    DEFAULT_SEED_DISCOVERY_INTERVAL, SeedDiscovery, SharedSeedDiscovery,
+use actor_core::{
+    DEFAULT_REMOTE_MAX_FRAME_BYTES, DowningPolicy, NodeEpoch, NodeId, SwimConfig,
+    cluster::{
+        ClusterCoreConfig, DEFAULT_SEED_DISCOVERY_INTERVAL, SeedDiscovery, SharedSeedDiscovery,
+        default_node_epoch,
+    },
 };
-
-/// Cross-platform TCP keepalive settings applied to cluster sockets via `socket2`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct TcpKeepalive {
-    /// Idle duration before the first keepalive probe is sent.
-    pub time: Option<Duration>,
-    /// Interval between consecutive keepalive probes after the first.
-    pub interval: Option<Duration>,
-    /// Maximum number of unanswered keepalive probes (applied on Unix platforms that support it).
-    pub retries: Option<u32>,
-}
-
-impl TcpKeepalive {
-    /// Creates an empty [`TcpKeepalive`] configuration.
-    #[must_use]
-    pub const fn new() -> Self {
-        Self {
-            time: None,
-            interval: None,
-            retries: None,
-        }
-    }
-
-    /// Sets the idle duration before the first keepalive probe.
-    #[must_use]
-    pub const fn with_time(mut self, time: Duration) -> Self {
-        self.time = Some(time);
-        self
-    }
-
-    /// Sets the interval between consecutive keepalive probes.
-    #[must_use]
-    pub const fn with_interval(mut self, interval: Duration) -> Self {
-        self.interval = Some(interval);
-        self
-    }
-
-    /// Sets the keepalive retry count (applied on supported Unix platforms).
-    #[must_use]
-    pub const fn with_retries(mut self, retries: u32) -> Self {
-        self.retries = Some(retries);
-        self
-    }
-
-    pub(crate) fn to_socket2(self) -> socket2::TcpKeepalive {
-        let mut ka = socket2::TcpKeepalive::new();
-        if let Some(t) = self.time {
-            ka = ka.with_time(t);
-        }
-        if let Some(i) = self.interval {
-            ka = ka.with_interval(i);
-        }
-        #[cfg(any(
-            target_os = "android",
-            target_os = "dragonfly",
-            target_os = "freebsd",
-            target_os = "fuchsia",
-            target_os = "illumos",
-            target_os = "ios",
-            target_os = "linux",
-            target_os = "macos",
-            target_os = "netbsd",
-            target_os = "tvos",
-            target_os = "visionos",
-            target_os = "watchos",
-        ))]
-        if let Some(r) = self.retries {
-            ka = ka.with_retries(r);
-        }
-        ka
-    }
-}
-
-/// Errors returned while starting or operating a [`crate::remote::ClusterNode`].
-#[derive(Debug)]
-pub enum ClusterError {
-    /// Underlying OS or Tokio I/O failure (bind failure, `EMFILE`, connection failure).
-    Io(io::Error),
-    /// Shard runtime or pool bootstrap error.
-    Runtime(String),
-    /// Internal shard executor channel closed during startup or dispatch.
-    Closed,
-    /// Invalid cluster or tablet configuration.
-    InvalidConfig(String),
-}
-
-impl fmt::Display for ClusterError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Io(err) => write!(f, "cluster I/O error: {err}"),
-            Self::Runtime(msg) => write!(f, "cluster runtime error: {msg}"),
-            Self::Closed => f.write_str("cluster shard executor closed"),
-            Self::InvalidConfig(msg) => write!(f, "invalid cluster config: {msg}"),
-        }
-    }
-}
-
-impl std::error::Error for ClusterError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Io(err) => Some(err),
-            Self::Runtime(_) | Self::Closed | Self::InvalidConfig(_) => None,
-        }
-    }
-}
-
-impl From<io::Error> for ClusterError {
-    fn from(err: io::Error) -> Self {
-        Self::Io(err)
-    }
-}
-
-/// Point-in-time health and traffic metrics for a [`crate::remote::ClusterNode`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct ClusterMetrics {
-    /// Currently active inbound peer TCP connections.
-    pub active_inbound_connections: usize,
-    /// Currently tracked outbound peer links across shards.
-    pub outbound_links: usize,
-    /// Total frames successfully encoded and queued onto peer links.
-    pub frames_sent: u64,
-    /// Total frames decoded from peer links.
-    pub frames_received: u64,
-    /// Total remote messages transparently redirected after a stale-epoch `NotOwner` hint.
-    pub route_redirects: u64,
-    /// Total inbound connections rejected due to handshake errors or connection cap.
-    pub rejected_inbound_connections: u64,
-    /// Number of remote peers currently tracked as permanently quarantined.
-    pub quarantined_peers: usize,
-    /// Number of active outbound remote death-watch subscriptions on this node.
-    pub active_remote_watches: usize,
-}
 
 /// Wire transport layer used by a [`crate::remote::ClusterNode`] for peer-to-peer cluster
 /// links, SWIM gossip probes, Raft replication, CRDT sync, and sharded actor messaging.
 #[derive(Clone, Debug, Default)]
 pub enum ClusterTransport {
-    /// Plaintext Tokio TCP (default, intended for trusted private VPC or mesh networks).
+    /// Plaintext Tokio TCP (default; deploy on a trusted private VPC/mesh).
     #[default]
     Tcp,
-    /// Encrypted TLS 1.3 / mTLS over Tokio TCP with cross-shard stream handoff.
+    /// Encrypted TLS 1.3 / mTLS over Tokio TCP with lossless Shard 0 -> Shard K handoff.
     #[cfg(feature = "tls")]
     Tls(crate::tls::TlsTransportConfig),
 }
@@ -170,14 +37,13 @@ pub struct ClusterConfig {
     pub node_epoch: NodeEpoch,
     /// Socket address on which Shard 0 binds the node's single TCP listener (`127.0.0.1:0` supported).
     pub listen_addr: SocketAddr,
-    /// Optional routable address advertised to peers in SWIM gossip (for Docker, Kubernetes, or NAT
-    /// deployments where `listen_addr` binds `0.0.0.0:<port>`). Defaults to the bound `listen_addr`.
+    /// Optional routable address advertised to peers in SWIM gossip.
     pub advertise_addr: Option<SocketAddr>,
     /// Static initial peer directory mapping remote [`NodeId`]s to their listening [`SocketAddr`].
     pub peers: BTreeMap<NodeId, SocketAddr>,
     /// Optional SWIM/gossip seed addresses dialed on startup to auto-discover peers.
     pub seeds: Vec<SocketAddr>,
-    /// Optional pluggable [`SeedDiscovery`] provider polled periodically by Shard 0 (e.g. DNS or K8s).
+    /// Optional pluggable [`SeedDiscovery`] provider polled periodically by Shard 0.
     pub seed_discovery: Option<SharedSeedDiscovery>,
     /// Refresh interval for polling [`Self::seed_discovery`] (default `5s`).
     pub seed_discovery_interval: Duration,
@@ -220,16 +86,10 @@ pub struct ClusterConfig {
 impl ClusterConfig {
     /// Creates a [`ClusterConfig`] with production-safe defaults for `(node_id, listen_addr)`.
     pub fn new(node_id: NodeId, listen_addr: SocketAddr) -> Self {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos() as u64)
-            .unwrap_or(1);
-        let node_epoch = NodeEpoch(nanos.max(1));
-
         Self {
             cluster_id: 1,
             node_id,
-            node_epoch,
+            node_epoch: default_node_epoch(),
             listen_addr,
             advertise_addr: None,
             peers: BTreeMap::new(),
@@ -261,6 +121,38 @@ impl ClusterConfig {
         }
     }
 
+    pub(crate) fn into_core_and_transport(self) -> (ClusterCoreConfig, ClusterTransport) {
+        let transport = self.transport;
+        let core = ClusterCoreConfig {
+            cluster_id: self.cluster_id,
+            node_id: self.node_id,
+            node_epoch: self.node_epoch,
+            listen_addr: self.listen_addr,
+            advertise_addr: self.advertise_addr,
+            peers: self.peers,
+            seeds: self.seeds,
+            seed_discovery: self.seed_discovery,
+            seed_discovery_interval: self.seed_discovery_interval,
+            swim: self.swim,
+            gossip_enabled: self.gossip_enabled,
+            max_remote_watches: self.max_remote_watches,
+            max_frame_bytes: self.max_frame_bytes,
+            initial_credits: self.initial_credits,
+            max_pending_replies: self.max_pending_replies,
+            max_inbound_connections: self.max_inbound_connections,
+            outbound_queue_capacity: self.outbound_queue_capacity,
+            enable_crc32c: self.enable_crc32c,
+            handshake_timeout: self.handshake_timeout,
+            connect_timeout: self.connect_timeout,
+            initial_reconnect_backoff: self.initial_reconnect_backoff,
+            max_reconnect_backoff: self.max_reconnect_backoff,
+            tcp_keepalive: self.tcp_keepalive,
+            tcp_nodelay: self.tcp_nodelay,
+            max_route_retries: self.max_route_retries,
+        };
+        (core, transport)
+    }
+
     /// Configures the peer-to-peer [`ClusterTransport`] (`Tcp` or `Tls`).
     #[must_use]
     pub fn with_transport(mut self, transport: ClusterTransport) -> Self {
@@ -290,9 +182,7 @@ impl ClusterConfig {
         self
     }
 
-    /// Overrides the routable address advertised to peers in SWIM gossip (for Docker, Kubernetes, or NAT).
-    ///
-    /// If `addr.port() == 0`, inherits the actual OS-assigned bound port from `listen_addr`.
+    /// Overrides the routable address advertised to peers in SWIM gossip.
     #[must_use]
     pub const fn with_advertise_addr(mut self, addr: SocketAddr) -> Self {
         self.advertise_addr = Some(addr);
@@ -333,8 +223,7 @@ impl ClusterConfig {
         self
     }
 
-    /// Configures a pluggable asynchronous [`SeedDiscovery`] provider (such as [`crate::DnsSeedDiscovery`]
-    /// or a custom Kubernetes/Consul resolver) and enables the Shard 0 gossip driver.
+    /// Configures a pluggable asynchronous [`SeedDiscovery`] provider.
     #[must_use]
     pub fn with_seed_discovery(mut self, discovery: Arc<dyn SeedDiscovery>) -> Self {
         self.seed_discovery = Some(discovery);
@@ -349,8 +238,7 @@ impl ClusterConfig {
         self
     }
 
-    /// Configures SWIM gossip intervals, Phi-accrual parameters, and downing policy,
-    /// and enables the Shard 0 gossip driver.
+    /// Configures SWIM gossip intervals, Phi-accrual parameters, and downing policy.
     #[must_use]
     pub const fn with_swim_config(mut self, swim: SwimConfig) -> Self {
         self.swim = swim;

@@ -1,154 +1,32 @@
-//! Tokio `LocalSet` / `LocalRuntime` implementation of [`ActorRuntime`] with
-//! cooperative yielding, Tokio timers (compatible with paused virtual time),
+//! Tokio `LocalSet` / `LocalRuntime` implementation of [`ActorRuntime`] and
+//! [`GatedActorRuntime`] with cooperative yielding, paused-time-compatible timers,
 //! and [`TaskGate`]-tracked graceful shutdown.
 
 use core::{
     fmt,
     future::{Future, poll_fn},
-    pin::{Pin, pin},
-    task::{Context, Poll, Waker},
+    pin::Pin,
+    task::{Context, Poll},
     time::Duration,
 };
-use std::{cell::RefCell, rc::Rc};
 
-use actor_core::{ActorRuntime, Instant};
+pub use actor_core::runtime::TaskGate;
+use actor_core::{
+    ActorRuntime, Instant, PanicPolicy, StdPanicBoundary,
+    runtime::{AmbientTimer, GateGuard, GatedActorRuntime},
+};
 
-struct TaskGateState {
-    open: bool,
-    active: usize,
-    close_waker: Option<Waker>,
-}
+/// Zero-sized ambient timer marker using [`TokioSleepFuture`] for
+/// `ActorRef::ask_timeout`, `ShardRegion::ask_timeout`, and `TestProbe::recv_timeout`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct TokioAmbient;
 
-/// Shard-local `!Send` shutdown gate tracking all actor tasks spawned on a
-/// [`crate::LocalActorSystem`].
-///
-/// Mirrors Glommio's `Gate` semantics in pure safe Rust: once [`Self::close`]
-/// begins, new spawns are rejected and [`Self::close`] resolves only after
-/// every in-flight task has exited (including unwinds or cancellations).
-#[derive(Clone)]
-pub struct TaskGate {
-    state: Rc<RefCell<TaskGateState>>,
-}
+impl AmbientTimer for TokioAmbient {
+    type SleepFuture = TokioSleepFuture;
 
-impl fmt::Debug for TaskGate {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let state = self.state.borrow();
-        f.debug_struct("TaskGate")
-            .field("open", &state.open)
-            .field("active", &state.active)
-            .finish()
-    }
-}
-
-impl Default for TaskGate {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-pub(crate) struct GateGuard {
-    state: Rc<RefCell<TaskGateState>>,
-}
-
-impl Drop for GateGuard {
-    fn drop(&mut self) {
-        let waker = {
-            let mut st = self.state.borrow_mut();
-            st.active = st.active.saturating_sub(1);
-            if st.active == 0 && !st.open {
-                st.close_waker.take()
-            } else {
-                None
-            }
-        };
-        if let Some(w) = waker {
-            w.wake();
-        }
-    }
-}
-
-impl TaskGate {
-    /// Creates an open [`TaskGate`] with zero active tasks.
-    pub fn new() -> Self {
-        Self {
-            state: Rc::new(RefCell::new(TaskGateState {
-                open: true,
-                active: 0,
-                close_waker: None,
-            })),
-        }
-    }
-
-    /// Returns `true` if the gate is still accepting newly spawned tasks.
     #[inline]
-    pub fn is_open(&self) -> bool {
-        self.state.borrow().open
-    }
-
-    /// Returns the number of currently active tasks tracked by this gate.
-    #[inline]
-    pub fn active_count(&self) -> usize {
-        self.state.borrow().active
-    }
-
-    /// Acquires a [`GateGuard`] if the gate is open, allowing callers to attach the guard
-    /// directly inside a single `tokio::task::spawn_local(async move { ... })` block without
-    /// nesting a second async state machine (which doubles future size).
-    #[inline]
-    pub(crate) fn try_acquire_guard(&self) -> Option<GateGuard> {
-        {
-            let mut st = self.state.borrow_mut();
-            if !st.open {
-                return None;
-            }
-            st.active += 1;
-        }
-        Some(GateGuard {
-            state: Rc::clone(&self.state),
-        })
-    }
-
-    /// Spawns `future` onto the current Tokio `LocalSet` / `LocalRuntime` if the
-    /// gate is still open. Returns `false` and drops `future` once closing.
-    pub fn spawn_local<F>(&self, future: F) -> bool
-    where
-        F: Future<Output = ()> + 'static,
-    {
-        let Some(guard) = self.try_acquire_guard() else {
-            return false;
-        };
-        tokio::task::spawn_local(async move {
-            let _guard = guard;
-            future.await;
-        });
-        true
-    }
-
-    /// Prevents further spawns and resolves once all active tasks have exited.
-    pub async fn close(&self) {
-        {
-            let mut st = self.state.borrow_mut();
-            st.open = false;
-            if st.active == 0 {
-                return;
-            }
-        }
-        poll_fn(|cx| {
-            let mut st = self.state.borrow_mut();
-            if st.active == 0 {
-                Poll::Ready(())
-            } else {
-                if st
-                    .close_waker
-                    .as_ref()
-                    .is_none_or(|w| !w.will_wake(cx.waker()))
-                {
-                    st.close_waker = Some(cx.waker().clone());
-                }
-                Poll::Pending
-            }
-        })
-        .await;
+    fn sleep(duration: Duration) -> Self::SleepFuture {
+        TokioSleepFuture::new(duration)
     }
 }
 
@@ -196,15 +74,6 @@ impl TokioLocalRuntime {
     pub fn gate(&self) -> Option<&TaskGate> {
         self.gate.as_ref()
     }
-
-    /// Acquires the optional [`TaskGate`] guard (`None` when the gate is closed).
-    #[inline]
-    pub(crate) fn try_acquire_gate_guard(&self) -> Option<Option<GateGuard>> {
-        match &self.gate {
-            Some(gate) => gate.try_acquire_guard().map(Some),
-            None => Some(None),
-        }
-    }
 }
 
 enum TokioSleepState {
@@ -220,6 +89,23 @@ enum TokioSleepState {
 /// fast path for [`Duration::ZERO`] and lazy timer allocation on first poll.
 pub struct TokioSleepFuture {
     state: TokioSleepState,
+}
+
+impl TokioSleepFuture {
+    #[inline]
+    fn new(duration: Duration) -> Self {
+        if duration.is_zero() {
+            return Self {
+                state: TokioSleepState::Zero,
+            };
+        }
+        Self {
+            state: TokioSleepState::Unpolled {
+                deadline: tokio::time::Instant::now().checked_add(duration),
+                duration,
+            },
+        }
+    }
 }
 
 impl fmt::Debug for TokioSleepFuture {
@@ -266,7 +152,9 @@ impl ActorRuntime for TokioLocalRuntime {
         F: Future<Output = ()> + 'static,
     {
         if let Some(gate) = &self.gate {
-            let _ = gate.spawn_local(future);
+            let _ = gate.spawn_with(future, |boxed| {
+                tokio::task::spawn_local(boxed);
+            });
             return;
         }
         tokio::task::spawn_local(future);
@@ -301,43 +189,40 @@ impl ActorRuntime for TokioLocalRuntime {
 
     #[inline]
     fn sleep(&self, duration: Duration) -> Self::SleepFuture {
-        if duration.is_zero() {
-            return TokioSleepFuture {
-                state: TokioSleepState::Zero,
-            };
-        }
-        TokioSleepFuture {
-            state: TokioSleepState::Unpolled {
-                deadline: tokio::time::Instant::now().checked_add(duration),
-                duration,
-            },
-        }
+        TokioSleepFuture::new(duration)
     }
 }
 
-/// Races `fut` against a Tokio timer deadline, polling `fut` first so an
-/// immediately ready future succeeds even when `duration` is zero.
-pub(crate) async fn tokio_timeout<F: Future>(
-    duration: Duration,
-    fut: F,
-) -> Result<F::Output, Duration> {
-    let mut fut = pin!(fut);
-    if duration.is_zero() {
-        return poll_fn(|cx| match fut.as_mut().poll(cx) {
-            Poll::Ready(val) => Poll::Ready(Ok(val)),
-            Poll::Pending => Poll::Ready(Err(duration)),
-        })
-        .await;
+impl GatedActorRuntime for TokioLocalRuntime {
+    type Gate = TaskGate;
+    type Guard = Option<GateGuard>;
+    type Timer = TokioAmbient;
+    type Boundary = StdPanicBoundary;
+
+    fn new_gated() -> (Self, Self::Gate) {
+        let gate = TaskGate::new();
+        let runtime = Self::with_gate(Some(gate.clone()));
+        (runtime, gate)
     }
-    let mut timer = pin!(tokio::time::sleep(duration));
-    poll_fn(|cx| {
-        if let Poll::Ready(val) = fut.as_mut().poll(cx) {
-            return Poll::Ready(Ok(val));
+
+    #[inline]
+    fn try_acquire_guard(&self) -> Option<Self::Guard> {
+        match &self.gate {
+            Some(gate) => gate.try_acquire_guard().map(Some),
+            None => Some(None),
         }
-        if timer.as_mut().poll(cx).is_ready() {
-            return Poll::Ready(Err(duration));
-        }
-        Poll::Pending
-    })
-    .await
+    }
+
+    #[inline]
+    fn spawn_unguarded<F>(&self, future: F)
+    where
+        F: Future<Output = ()> + 'static,
+    {
+        tokio::task::spawn_local(future);
+    }
+
+    #[inline]
+    fn boundary(&self, policy: PanicPolicy) -> Self::Boundary {
+        StdPanicBoundary::new(policy)
+    }
 }

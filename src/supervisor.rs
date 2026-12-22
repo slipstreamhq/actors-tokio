@@ -1,15 +1,14 @@
 //! Tokio extensions for [`SupervisorBuilder`] and [`SupervisorHandle`] enabling
-//! cross-shard [`ActorRef<M>`] supervised children alongside zero-atomic [`actor_core::LocalRef<M>`] children.
+//! cross-shard `ActorRef<M>` supervised children alongside zero-atomic `LocalRef<M>` children.
 
 use core::future::Future;
-use std::rc::Rc;
 
 use actor_core::{
-    Actor, ActorConfig, ChildRestart, DynamicChildError, DynamicChildSpec, SendDeadLetterHook,
-    SignalSender, SupervisorBuilder, SupervisorHandle, shared_mailbox_with_dead_letters,
+    Actor, ActorConfig, ChildRestart, DynamicChildError, SendDeadLetterHook, SharedSupervisorExt,
+    SharedSupervisorHandleExt, SupervisorBuilder, SupervisorHandle,
 };
 
-use crate::actor_ref::ActorRef;
+use crate::{actor_ref::ActorRef, runtime::TokioAmbient};
 
 /// Extension trait adding cross-shard supervised children onto [`SupervisorBuilder`].
 pub trait TokioSupervisorExt {
@@ -54,7 +53,7 @@ impl TokioSupervisorExt for SupervisorBuilder {
         A::Msg: Send,
         F: FnMut() -> A + 'static,
     {
-        self.child_shared_with_dead_letters(name, restart, config, None, factory)
+        SharedSupervisorExt::<TokioAmbient>::child_shared(self, name, restart, config, factory)
     }
 
     fn child_shared_with_dead_letters<A, F>(
@@ -70,25 +69,21 @@ impl TokioSupervisorExt for SupervisorBuilder {
         A::Msg: Send,
         F: FnMut() -> A + 'static,
     {
-        let actor_id = self.id_gen().next_id();
-        let (tx, rx) =
-            shared_mailbox_with_dead_letters::<A::Msg>(actor_id, config.mailbox, dead_letter);
-        let addr = ActorRef::new(tx.clone());
-        let signal_tx: SignalSender = Rc::new(move |sig| {
-            let _ = tx.send_system(sig);
-        });
-        self.register_child_with_mailbox(
-            name, actor_id, restart, config, rx, signal_tx, None, factory,
-        );
-        addr
+        SharedSupervisorExt::<TokioAmbient>::child_shared_with_dead_letters(
+            self,
+            name,
+            restart,
+            config,
+            dead_letter,
+            factory,
+        )
     }
 }
 
 /// Extension trait adding cross-shard dynamic child spawning (`ActorRef<A::Msg>`) onto
 /// [`SupervisorHandle`].
 pub trait TokioSupervisorHandleExt {
-    /// Dynamically starts a cross-shard child actor (`ActorRef<A::Msg>`) on a running
-    /// supervisor, returning its persistent [`ActorRef`] once `on_start` succeeds.
+    /// Dynamically starts a cross-shard child actor (`ActorRef<A::Msg>`) on a running supervisor.
     fn start_child_shared<A, F>(
         &self,
         name: impl Into<String>,
@@ -129,8 +124,10 @@ impl TokioSupervisorHandleExt for SupervisorHandle {
         A::Msg: Send,
         F: FnMut() -> A + 'static,
     {
-        self.start_child_shared_with_dead_letters(name, restart, config, None, factory)
-            .await
+        SharedSupervisorHandleExt::<TokioAmbient>::start_child_shared(
+            self, name, restart, config, factory,
+        )
+        .await
     }
 
     async fn start_child_shared_with_dead_letters<A, F>(
@@ -146,17 +143,14 @@ impl TokioSupervisorHandleExt for SupervisorHandle {
         A::Msg: Send,
         F: FnMut() -> A + 'static,
     {
-        let actor_id = self.id_gen().next_id();
-        let (tx, rx) =
-            shared_mailbox_with_dead_letters::<A::Msg>(actor_id, config.mailbox, dead_letter);
-        let addr = ActorRef::new(tx.clone());
-        let signal_tx: SignalSender = Rc::new(move |sig| {
-            let _ = tx.send_system(sig);
-        });
-        let spec = DynamicChildSpec::with_mailbox(
-            name, actor_id, restart, config, rx, signal_tx, None, factory,
-        );
-        self.start_custom_child(spec).await?;
-        Ok(addr)
+        SharedSupervisorHandleExt::<TokioAmbient>::start_child_shared_with_dead_letters(
+            self,
+            name,
+            restart,
+            config,
+            dead_letter,
+            factory,
+        )
+        .await
     }
 }

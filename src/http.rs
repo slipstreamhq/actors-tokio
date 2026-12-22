@@ -587,7 +587,9 @@ impl IntoHttpError for ClusterError {
         match self {
             ClusterError::InvalidConfig(msg) => ActorHttpError::bad_request(msg),
             ClusterError::Closed => ActorHttpError::service_unavailable("cluster node closed"),
-            ClusterError::Io(io_err) if io_err.kind() == io::ErrorKind::TimedOut => {
+            ClusterError::Io(io_err)
+                if io_err.kind() == crate::remote::ClusterIoErrorKind::TimedOut =>
+            {
                 ActorHttpError::gateway_timeout(io_err.to_string())
             }
             ClusterError::Io(io_err) => ActorHttpError::service_unavailable(io_err.to_string()),
@@ -1815,11 +1817,16 @@ where
                         )));
                     };
                     let key = parse_key(raw_id).map_err(ActorHttpError::bad_request)?;
-                    region
-                        .ask_timeout(key, timeout, |reply| make_msg(reply))
-                        .await
-                        .map(Json)
-                        .map_err(IntoHttpError::into_http_error)
+                    let res = match tokio::time::timeout(
+                        timeout,
+                        region.ask(key, |reply| make_msg(reply)),
+                    )
+                    .await
+                    {
+                        Ok(inner) => inner,
+                        Err(_) => Err(AskError::TimedOut(timeout)),
+                    };
+                    res.map(Json).map_err(IntoHttpError::into_http_error)
                 }
             }),
         )
@@ -1860,11 +1867,16 @@ where
                             )));
                         };
                         let key = parse_key(raw_id).map_err(ActorHttpError::bad_request)?;
-                        region
-                            .ask_timeout(key, timeout, |reply| make_msg(payload, reply))
-                            .await
-                            .map(Json)
-                            .map_err(IntoHttpError::into_http_error)
+                        let res = match tokio::time::timeout(
+                            timeout,
+                            region.ask(key, |reply| make_msg(payload, reply)),
+                        )
+                        .await
+                        {
+                            Ok(inner) => inner,
+                            Err(_) => Err(AskError::TimedOut(timeout)),
+                        };
+                        res.map(Json).map_err(IntoHttpError::into_http_error)
                     }
                 },
             ),

@@ -39,7 +39,10 @@ pub use rustls;
 pub use rustls_pki_types;
 
 #[cfg(not(loom))]
-use crate::remote::framing::{AsyncFrameRead, AsyncFrameWrite, write_all_vectored_async};
+use actor_core::cluster::{AsyncFrameRead, AsyncFrameWrite, ClusterIoError};
+
+#[cfg(not(loom))]
+use crate::remote::driver::write_all_slices_async;
 
 /// Default ALPN protocol identifier negotiated by `actors-tokio` cluster TLS links.
 pub const DEFAULT_CLUSTER_ALPN: &[u8] = b"actors-tokio/1";
@@ -449,31 +452,31 @@ mod stream_io {
 
     impl AsyncFrameRead for TokioTlsStream {
         #[inline]
-        async fn read_into_vec(&mut self, buf: &mut Vec<u8>) -> io::Result<usize> {
-            self.inner.read_buf(buf).await
+        async fn read_into_vec(&mut self, buf: &mut Vec<u8>) -> Result<usize, ClusterIoError> {
+            self.inner.read_buf(buf).await.map_err(ClusterIoError::from)
         }
     }
 
     impl AsyncFrameWrite for TokioTlsStream {
         #[inline]
-        async fn write_all_slices(&mut self, bufs: &mut [IoSlice<'_>]) -> io::Result<()> {
-            write_all_vectored_async(&mut self.inner, bufs).await?;
-            self.inner.flush().await
+        async fn write_all_slices(&mut self, bufs: &[&[u8]]) -> Result<(), ClusterIoError> {
+            write_all_slices_async(&mut self.inner, bufs).await?;
+            self.inner.flush().await.map_err(ClusterIoError::from)
         }
     }
 
     impl AsyncFrameRead for TokioTlsReadHalf {
         #[inline]
-        async fn read_into_vec(&mut self, buf: &mut Vec<u8>) -> io::Result<usize> {
-            self.inner.read_buf(buf).await
+        async fn read_into_vec(&mut self, buf: &mut Vec<u8>) -> Result<usize, ClusterIoError> {
+            self.inner.read_buf(buf).await.map_err(ClusterIoError::from)
         }
     }
 
     impl AsyncFrameWrite for TokioTlsWriteHalf {
         #[inline]
-        async fn write_all_slices(&mut self, bufs: &mut [IoSlice<'_>]) -> io::Result<()> {
-            write_all_vectored_async(&mut self.inner, bufs).await?;
-            self.inner.flush().await
+        async fn write_all_slices(&mut self, bufs: &[&[u8]]) -> Result<(), ClusterIoError> {
+            write_all_slices_async(&mut self.inner, bufs).await?;
+            self.inner.flush().await.map_err(ClusterIoError::from)
         }
     }
 }
