@@ -9,7 +9,8 @@ pub use actor_core::cluster::{
 use actor_core::{
     DEFAULT_REMOTE_MAX_FRAME_BYTES, DowningPolicy, NodeEpoch, NodeId, SwimConfig,
     cluster::{
-        ClusterCoreConfig, DEFAULT_SEED_DISCOVERY_INTERVAL, SeedDiscovery, SharedSeedDiscovery,
+        ClusterCoreConfig, ClusterPolicy, ClusterProfile, DEFAULT_SEED_DISCOVERY_INTERVAL,
+        SeedDiscovery, SharedPolicyHook, SharedSeedDiscovery, TransportCapabilities,
         default_node_epoch,
     },
 };
@@ -24,6 +25,18 @@ pub enum ClusterTransport {
     /// Encrypted TLS 1.3 / mTLS over Tokio TCP with lossless Shard 0 -> Shard K handoff.
     #[cfg(feature = "tls")]
     Tls(crate::tls::TlsTransportConfig),
+}
+
+impl ClusterTransport {
+    /// Declares this transport's [`TransportCapabilities`] for fail-closed Ops policy checks.
+    #[must_use]
+    pub const fn capabilities(&self) -> TransportCapabilities {
+        match self {
+            Self::Tcp => TransportCapabilities::tcp_mux("tokio-tcp"),
+            #[cfg(feature = "tls")]
+            Self::Tls(_) => TransportCapabilities::mtls_mux("tokio-tls-mtls"),
+        }
+    }
 }
 
 /// Configuration for a Tokio [`crate::remote::ClusterNode`].
@@ -81,6 +94,14 @@ pub struct ClusterConfig {
     pub max_route_retries: u8,
     /// Peer-to-peer wire transport ([`ClusterTransport::Tcp`] or `Tls`).
     pub transport: ClusterTransport,
+    /// Optional fail-closed Ops [`ClusterPolicy`] (transport encryption, mTLS, CIDR, IP family).
+    pub policy: Option<ClusterPolicy>,
+    /// Optional custom Ops [`actor_core::cluster::PolicyHook`] evaluated alongside [`Self::policy`].
+    pub policy_hook: Option<SharedPolicyHook>,
+    /// Optional availability zone / failure-domain identifier advertised to peers.
+    pub zone: Option<String>,
+    /// Optional custom Ops metadata `(key, value)` labels advertised to peers.
+    pub labels: Vec<(String, String)>,
 }
 
 impl ClusterConfig {
@@ -118,6 +139,10 @@ impl ClusterConfig {
             tcp_nodelay: true,
             max_route_retries: 20,
             transport: ClusterTransport::Tcp,
+            policy: None,
+            policy_hook: None,
+            zone: None,
+            labels: Vec::new(),
         }
     }
 
@@ -149,6 +174,10 @@ impl ClusterConfig {
             tcp_keepalive: self.tcp_keepalive,
             tcp_nodelay: self.tcp_nodelay,
             max_route_retries: self.max_route_retries,
+            policy: self.policy,
+            policy_hook: self.policy_hook,
+            zone: self.zone,
+            labels: self.labels,
         };
         (core, transport)
     }
@@ -314,6 +343,52 @@ impl ClusterConfig {
     #[must_use]
     pub const fn with_max_route_retries(mut self, retries: u8) -> Self {
         self.max_route_retries = retries;
+        self
+    }
+
+    /// Configures a named fail-closed Ops [`ClusterProfile`] preset.
+    #[must_use]
+    pub fn with_profile(mut self, profile: ClusterProfile) -> Self {
+        self.policy = Some(ClusterPolicy::from_profile(profile));
+        self
+    }
+
+    /// Configures an explicit declarative fail-closed [`ClusterPolicy`].
+    #[must_use]
+    pub fn with_policy(mut self, policy: ClusterPolicy) -> Self {
+        self.policy = Some(policy);
+        self
+    }
+
+    /// Attaches a custom Ops [`actor_core::cluster::PolicyHook`].
+    #[must_use]
+    pub fn with_policy_hook(mut self, hook: SharedPolicyHook) -> Self {
+        self.policy_hook = Some(hook);
+        self
+    }
+
+    /// Sets the node's availability zone / failure-domain identifier.
+    #[must_use]
+    pub fn with_zone(mut self, zone: impl Into<String>) -> Self {
+        let z = zone.into();
+        if !z.is_empty() {
+            self.zone = Some(z);
+        }
+        self
+    }
+
+    /// Attaches a custom Ops metadata label `(key, value)`.
+    #[must_use]
+    pub fn with_label(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        let k = key.into();
+        let v = value.into();
+        if !k.is_empty() {
+            if let Some((_, existing)) = self.labels.iter_mut().find(|(ek, _)| *ek == k) {
+                *existing = v;
+            } else {
+                self.labels.push((k, v));
+            }
+        }
         self
     }
 }

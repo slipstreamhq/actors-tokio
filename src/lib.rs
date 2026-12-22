@@ -82,14 +82,16 @@ pub use actor_core::SharedCancelHandle;
 pub use crate::remote::{
     AsyncFrameRead, AsyncFrameWrite, BootstrapConfig, ClusterConfig, ClusterError,
     ClusterGroupRouter, ClusterIoError, ClusterIoErrorKind, ClusterMetrics, ClusterNode,
-    ClusterObserverHandle, ClusterPublisher, ClusterSingleton, ClusterSingletonConfig,
-    ClusterTransport, ClusteredShardRegion, DEFAULT_SEED_DISCOVERY_INTERVAL, DnsSeedDiscovery,
-    FixedTabletPartitioner, FrameReader, GossipRingTopologyProvider, LocalWalTabletTransfer,
-    MAX_CRDT_KEYS_PER_NODE, MAX_DISCOVERED_SEEDS, NoopTabletStateTransfer, RaftClusterConfig,
-    RaftTopologyProvider, RemoteIoError, RemoteLinkHandle, RemoteShardTransport, SbrPolicy,
-    SeedDiscovery, ShutdownSignal, StaticSeedDiscovery, StaticTopologyProvider, TabletExportFuture,
-    TabletImportFuture, TabletStateTransfer, TcpKeepalive, TokioClusterDriver,
-    TokioRaftStateStorage, singleton_tablet_id,
+    ClusterObserverHandle, ClusterPolicy, ClusterProfile, ClusterPublisher, ClusterSingleton,
+    ClusterSingletonConfig, ClusterTransport, ClusteredShardRegion, ControlPlaneTopologyProvider,
+    DEFAULT_SEED_DISCOVERY_INTERVAL, DnsSeedDiscovery, FixedTabletPartitioner, FrameReader,
+    GossipRingTopologyProvider, IpCidr, IpFamilyPolicy, LocalWalTabletTransfer,
+    MAX_CRDT_KEYS_PER_NODE, MAX_DISCOVERED_SEEDS, NoopTabletStateTransfer, PolicyHook,
+    PolicyViolation, RaftClusterConfig, RaftTopologyProvider, RemoteIoError, RemoteLinkHandle,
+    RemoteShardTransport, SbrPolicy, SeedDiscovery, SharedPolicyHook, ShutdownSignal,
+    StaticSeedDiscovery, StaticTopologyProvider, TabletExportFuture, TabletImportFuture,
+    TabletStateTransfer, TcpKeepalive, TokioClusterDriver, TokioRaftStateStorage,
+    TransportCapabilities, singleton_tablet_id,
 };
 
 #[cfg(feature = "tls")]

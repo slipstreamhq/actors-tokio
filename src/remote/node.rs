@@ -214,11 +214,12 @@ impl ClusterNode {
         builder: ShardedSystemBuilder,
         config: ClusterConfig,
     ) -> Result<Self, ClusterError> {
+        let (core_cfg, transport) = config.into_core_and_transport();
+        core_cfg.validate_transport(&transport.capabilities())?;
         let system = builder
-            .node(config.node_id)
+            .node(core_cfg.node_id)
             .start()
             .map_err(ClusterError::from)?;
-        let (core_cfg, transport) = config.into_core_and_transport();
         let driver = TokioClusterDriver::new(transport);
         let core = ClusterNodeCore::start(system.core().clone(), core_cfg, driver).await?;
         Ok(Self {

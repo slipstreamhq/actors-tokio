@@ -8,11 +8,13 @@ pub mod node;
 
 pub use actor_core::cluster::{
     AsyncFrameRead, AsyncFrameWrite, BootstrapConfig, ClusterError, ClusterIoError,
-    ClusterIoErrorKind, ClusterMetrics, ClusterSingletonConfig, DEFAULT_SEED_DISCOVERY_INTERVAL,
-    FixedTabletPartitioner, FrameReader, MAX_CRDT_KEYS_PER_NODE, MAX_DISCOVERED_SEEDS,
-    NoopTabletStateTransfer, RaftClusterConfig, RemoteIoError, RemoteLinkHandle, SbrPolicy,
-    SeedDiscovery, ShutdownSignal, StaticSeedDiscovery, StaticTopologyProvider, TabletExportFuture,
-    TabletImportFuture, TabletStateTransfer, TcpKeepalive, singleton_tablet_id,
+    ClusterIoErrorKind, ClusterMetrics, ClusterPolicy, ClusterProfile, ClusterSingletonConfig,
+    ControlPlaneTopologyProvider, DEFAULT_SEED_DISCOVERY_INTERVAL, FixedTabletPartitioner,
+    FrameReader, IpCidr, IpFamilyPolicy, MAX_CRDT_KEYS_PER_NODE, MAX_DISCOVERED_SEEDS,
+    NoopTabletStateTransfer, PolicyHook, PolicyViolation, RaftClusterConfig, RemoteIoError,
+    RemoteLinkHandle, SbrPolicy, SeedDiscovery, SharedPolicyHook, ShutdownSignal,
+    StaticSeedDiscovery, StaticTopologyProvider, TabletExportFuture, TabletImportFuture,
+    TabletStateTransfer, TcpKeepalive, TransportCapabilities, singleton_tablet_id,
 };
 
 pub use self::{

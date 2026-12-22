@@ -594,6 +594,9 @@ impl IntoHttpError for ClusterError {
             }
             ClusterError::Io(io_err) => ActorHttpError::service_unavailable(io_err.to_string()),
             ClusterError::Runtime(msg) => ActorHttpError::internal(msg),
+            ClusterError::Policy(violation) => {
+                ActorHttpError::new(StatusCode::FORBIDDEN, violation.to_string())
+            }
         }
     }
 }

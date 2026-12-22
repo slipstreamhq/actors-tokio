@@ -472,8 +472,8 @@ async fn run_accept_loop(
             break;
         };
 
-        let stream = match accept_res {
-            Ok((s, _peer_addr)) => s,
+        let (stream, peer_addr) = match accept_res {
+            Ok(pair) => pair,
             Err(err) if matches!(err.raw_os_error(), Some(12 | 23 | 24)) => {
                 let _ = race_shutdown(
                     tokio::time::sleep(Duration::from_millis(20)),
@@ -496,6 +496,11 @@ async fn run_accept_loop(
                 continue;
             }
         };
+
+        if ctx.admit_inbound_addr(peer_addr).is_err() {
+            drop(stream);
+            continue;
+        }
 
         let Some(guard) = ctx.try_acquire_inbound_conn() else {
             if matches!(ctx.driver.transport, ClusterTransport::Tcp) {
