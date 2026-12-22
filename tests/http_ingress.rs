@@ -1057,3 +1057,222 @@ async fn embeds_cleanly_into_existing_stateful_axum_app_without_route_collisions
 
     system.shutdown().await;
 }
+
+#[cfg(feature = "cluster-inspect")]
+#[tokio::test]
+async fn unified_cluster_inspect_endpoints_standalone_custom_prefix_and_dedicated_mode() {
+    use actors_tokio::{
+        AdminConfig, CLUSTER_INSPECT_SCHEMA_VERSION, ClusterInspectSnapshot, HealthInspect,
+        cluster_inspect_router,
+    };
+
+    let system = ShardedSystem::builder(2)
+        .name("tokio-inspect")
+        .start()
+        .unwrap();
+    let _actor = system
+        .spawn_on_shard(actors_tokio::ShardId::LOCAL, || WalletActor { balance: 42 })
+        .await
+        .unwrap();
+
+    // 1) Default SharedPort prefix `/_glommio/{cluster,metrics,health}`.
+    let cfg = ActorObservabilityConfig::new()
+        .with_sharded_observer(system.observer_handle())
+        .with_cluster_name("tokio-dev")
+        .with_service_name("wallet-tokio")
+        .with_az("eu-north-1b")
+        .with_app_port(8080);
+    let readiness = cfg.readiness();
+    let app = Router::new().with_actor_observability(cfg);
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::get("/_glommio/cluster")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let snap: ClusterInspectSnapshot =
+        serde_json::from_str(&body_text(resp).await).expect("deserialize ClusterInspectSnapshot");
+    assert_eq!(snap.schema_version, CLUSTER_INSPECT_SCHEMA_VERSION);
+    assert_eq!(snap.cluster_name, "tokio-dev");
+    assert_eq!(snap.runtime, "tokio");
+    assert_eq!(snap.service_name, "wallet-tokio");
+    assert_eq!(snap.nic_driver, "tokio");
+    assert_eq!(snap.cores, 2);
+    assert_eq!(snap.az, "eu-north-1b");
+    assert_eq!(snap.admin_port, 8080);
+    assert_eq!(snap.raft.role, "Standalone");
+    let actors = snap.actors.as_ref().expect("actors telemetry present");
+    assert!(actors.active_actors >= 1);
+    assert_eq!(actors.shards, 2);
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::get("/_glommio/metrics")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers().get(header::CONTENT_TYPE).unwrap(),
+        PROMETHEUS_CONTENT_TYPE
+    );
+    let prom = body_text(resp).await;
+    assert!(prom.contains("glommio_actors_active_actors "));
+    assert!(prom.contains("glommio_swim_members_alive 1\n"));
+
+    let resp = app
+        .clone()
+        .oneshot(Request::get("/_glommio/health").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let health: HealthInspect =
+        serde_json::from_str(&body_text(resp).await).expect("deserialize HealthInspect");
+    assert!(health.ok);
+    assert_eq!(health.runtime, "tokio");
+    assert_eq!(health.service_name, "wallet-tokio");
+
+    readiness.set_draining();
+    let resp = app
+        .oneshot(Request::get("/_glommio/health").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let bad_health: HealthInspect = serde_json::from_str(&body_text(resp).await).unwrap();
+    assert!(!bad_health.ok);
+
+    // 2) Custom prefix `/ops/internal` and DedicatedPort isolation.
+    let custom_cfg = ActorObservabilityConfig::new()
+        .with_sharded_observer(system.observer_handle())
+        .with_admin_config(AdminConfig::shared("/ops/internal"));
+    let custom_app = Router::new().with_actor_observability(custom_cfg);
+    let ok_custom = custom_app
+        .clone()
+        .oneshot(
+            Request::get("/ops/internal/cluster")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_custom.status(), StatusCode::OK);
+    let missing_default = custom_app
+        .oneshot(
+            Request::get("/_glommio/cluster")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(missing_default.status(), StatusCode::NOT_FOUND);
+
+    let dedicated_cfg = ActorObservabilityConfig::new()
+        .with_sharded_observer(system.observer_handle())
+        .with_admin_config(AdminConfig::dedicated(9644, "/_glommio"));
+    let app_port_router = Router::new().with_actor_observability(dedicated_cfg.clone());
+    let admin_port_router: Router = cluster_inspect_router(dedicated_cfg);
+    assert_eq!(
+        app_port_router
+            .oneshot(
+                Request::get("/_glommio/cluster")
+                    .body(Body::empty())
+                    .unwrap()
+            )
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        admin_port_router
+            .oneshot(
+                Request::get("/_glommio/cluster")
+                    .body(Body::empty())
+                    .unwrap()
+            )
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
+    system.shutdown().await;
+}
+
+#[cfg(all(feature = "cluster", feature = "cluster-inspect"))]
+#[tokio::test]
+async fn unified_cluster_inspect_reports_raft_tablets_and_swim_members() {
+    use actors_tokio::{
+        ClusterConfig, ClusterInspectSnapshot, ClusterNode, NodeId, RaftClusterConfig,
+    };
+
+    let node_id = NodeId(3);
+    let node = ClusterNode::start(
+        ShardedSystem::builder(2)
+            .name("tokio-cluster-inspect")
+            .node(node_id),
+        ClusterConfig::new(node_id, "127.0.0.1:0".parse().unwrap()),
+    )
+    .await
+    .unwrap();
+    let raft = node
+        .start_raft_topology(RaftClusterConfig::new(8, &[(node_id, 2)]))
+        .await
+        .unwrap();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while raft.leader_id().is_none() {
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let cfg = ActorObservabilityConfig::new()
+        .with_cluster_observer(node.observer_handle())
+        .with_raft_topology(Arc::clone(&raft))
+        .with_cluster_name("tokio-prod");
+    let app = Router::new().with_actor_observability(cfg);
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::get("/_glommio/cluster")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let snap: ClusterInspectSnapshot = serde_json::from_str(&body_text(resp).await).unwrap();
+    assert_eq!(snap.cluster_name, "tokio-prod");
+    assert_eq!(snap.runtime, "tokio");
+    assert_eq!(snap.node_id, 3);
+    assert_eq!(snap.raft.role, "Leader");
+    assert_eq!(snap.raft.leader_id, Some(3));
+    assert!(snap.raft.is_voter);
+    assert_eq!(snap.num_tablets, 8);
+    assert_eq!(snap.tablets.len(), 8);
+    assert!(snap.members.iter().any(|m| m.node_id == 3 && m.status == "Alive"));
+    assert_eq!(snap.actors.as_ref().unwrap().shards, 2);
+
+    let prom_resp = app
+        .oneshot(
+            Request::get("/_glommio/metrics")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let prom = body_text(prom_resp).await;
+    assert!(prom.contains("glommio_raft_is_leader 1\n"));
+    assert!(prom.contains("glommio_tablets_owned 8\n"));
+
+    node.shutdown().await;
+}

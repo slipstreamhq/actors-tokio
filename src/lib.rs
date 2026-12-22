@@ -106,6 +106,15 @@ pub use crate::http::{
     extract_or_new_trace_context, fresh_trace_context, healthz_route, inject_traceparent_header,
     metrics_route, observability_router, observer_route, readyz_route,
 };
+#[cfg(all(feature = "cluster-inspect", not(loom)))]
+pub use crate::http::{
+    ActorInspectState, AdminConfig, AdminMode, AdminRoute, CLUSTER_INSPECT_SCHEMA_VERSION,
+    ClusterEventInspect, ClusterInspectSnapshot, DEFAULT_ADMIN_PORT, DEFAULT_ADMIN_PREFIX,
+    HealthInspect, NvmeInspect, RaftInspectState, S3ActivityInspect, SwimMemberInspect,
+    TabletInspect, cluster_inspect_health_route, cluster_inspect_metrics_route,
+    cluster_inspect_route, cluster_inspect_router, format_prometheus_metrics,
+    glommio_cluster_inspect,
+};
 
 pub use actor_core::{
     Actor, ActorConfig, ActorContext, ActorId, ActorIdGenerator, ActorMailboxEntry, ActorRuntime,
@@ -320,5 +329,12 @@ pub mod prelude {
         extract_or_new_trace_context, fresh_trace_context, healthz_route,
         inject_traceparent_header, metrics_route, observability_router, observer_route,
         readyz_route,
+    };
+    #[cfg(all(feature = "cluster-inspect", not(loom)))]
+    pub use crate::{
+        ActorInspectState, AdminConfig, AdminMode, AdminRoute, CLUSTER_INSPECT_SCHEMA_VERSION,
+        ClusterInspectSnapshot, HealthInspect, RaftInspectState, SwimMemberInspect, TabletInspect,
+        cluster_inspect_health_route, cluster_inspect_metrics_route, cluster_inspect_route,
+        cluster_inspect_router, format_prometheus_metrics,
     };
 }

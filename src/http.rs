@@ -74,6 +74,15 @@ use crate::remote::{ClusterError, ClusterObserverHandle, RaftTopologyProvider};
 pub use ::http as http_types;
 /// Re-export of the [`axum`] crate used by this integration layer.
 pub use axum;
+/// Re-export of the Tier 0 [`glommio_cluster_inspect`] schema and Prometheus formatter
+/// (enabled via the opt-in `cluster-inspect` Cargo feature).
+#[cfg(feature = "cluster-inspect")]
+pub use glommio_cluster_inspect::{
+    self, ActorInspectState, AdminConfig, AdminMode, AdminRoute, CLUSTER_INSPECT_SCHEMA_VERSION,
+    ClusterEventInspect, ClusterInspectSnapshot, DEFAULT_ADMIN_PORT, DEFAULT_ADMIN_PREFIX,
+    HealthInspect, NvmeInspect, RaftInspectState, S3ActivityInspect, SwimMemberInspect,
+    TabletInspect, format_prometheus_metrics,
+};
 
 /// Standard W3C Trace Context HTTP header name (`traceparent`).
 pub const TRACEPARENT_HEADER: &str = "traceparent";
@@ -651,6 +660,29 @@ pub struct ActorObservabilityConfig {
     pub metrics: Arc<IngressMetrics>,
     /// Shared readiness/drain state.
     pub readiness: Arc<ReadinessState>,
+    /// Configurable admin placement and URL prefix for unified cluster inspection endpoints
+    /// (default: `AdminConfig::shared("/_glommio")`).
+    #[cfg(feature = "cluster-inspect")]
+    pub admin_config: AdminConfig,
+    /// Logical cluster name exported in [`ClusterInspectSnapshot`] (empty falls back to
+    /// `"cluster-<cluster_id>"` when clustered or `"standalone"` otherwise).
+    #[cfg(feature = "cluster-inspect")]
+    pub cluster_name: String,
+    /// Hosted service name exported in [`ClusterInspectSnapshot`] (default: `"actors-tokio"`).
+    #[cfg(feature = "cluster-inspect")]
+    pub service_name: String,
+    /// Availability zone or environment label exported in [`ClusterInspectSnapshot`].
+    #[cfg(feature = "cluster-inspect")]
+    pub az: String,
+    /// Advertised IPv4/host string exported in [`ClusterInspectSnapshot`].
+    #[cfg(feature = "cluster-inspect")]
+    pub advertised_ip: String,
+    /// Advertised application HTTP port exported in [`ClusterInspectSnapshot`].
+    #[cfg(feature = "cluster-inspect")]
+    pub app_port: u16,
+    /// Monotonic boot timestamp used for `uptime_ms` in [`ClusterInspectSnapshot`].
+    #[cfg(feature = "cluster-inspect")]
+    pub started_at: StdInstant,
 }
 
 impl Default for ActorObservabilityConfig {
@@ -667,6 +699,15 @@ impl fmt::Debug for ActorObservabilityConfig {
         {
             s.field("has_cluster_observer", &self.cluster_observer.is_some());
             s.field("has_raft_topology", &self.raft_topology.is_some());
+        }
+        #[cfg(feature = "cluster-inspect")]
+        {
+            s.field("admin_config", &self.admin_config)
+                .field("cluster_name", &self.cluster_name)
+                .field("service_name", &self.service_name)
+                .field("az", &self.az)
+                .field("advertised_ip", &self.advertised_ip)
+                .field("app_port", &self.app_port);
         }
         s.field("min_cluster_nodes", &self.min_cluster_nodes)
             .field("observer_top_entries", &self.observer_top_entries)
@@ -693,6 +734,20 @@ impl ActorObservabilityConfig {
             extra_metrics: None,
             metrics: Arc::new(IngressMetrics::default()),
             readiness: Arc::new(ReadinessState::new()),
+            #[cfg(feature = "cluster-inspect")]
+            admin_config: AdminConfig::shared(DEFAULT_ADMIN_PREFIX),
+            #[cfg(feature = "cluster-inspect")]
+            cluster_name: String::new(),
+            #[cfg(feature = "cluster-inspect")]
+            service_name: String::from("actors-tokio"),
+            #[cfg(feature = "cluster-inspect")]
+            az: String::from("linux"),
+            #[cfg(feature = "cluster-inspect")]
+            advertised_ip: String::from("127.0.0.1"),
+            #[cfg(feature = "cluster-inspect")]
+            app_port: 0,
+            #[cfg(feature = "cluster-inspect")]
+            started_at: StdInstant::now(),
         }
     }
 
@@ -774,6 +829,303 @@ impl ActorObservabilityConfig {
     pub fn with_readiness(mut self, readiness: Arc<ReadinessState>) -> Self {
         self.readiness = readiness;
         self
+    }
+
+    /// Configures placement and path prefix for the unified [`glommio_cluster_inspect`]
+    /// admin endpoints (`<prefix>/cluster`, `<prefix>/metrics`, `<prefix>/health`).
+    #[cfg(feature = "cluster-inspect")]
+    #[must_use]
+    pub fn with_admin_config(mut self, admin_config: AdminConfig) -> Self {
+        self.admin_config = admin_config;
+        self
+    }
+
+    /// Sets the logical cluster name reported in [`ClusterInspectSnapshot`].
+    #[cfg(feature = "cluster-inspect")]
+    #[must_use]
+    pub fn with_cluster_name(mut self, cluster_name: impl Into<String>) -> Self {
+        self.cluster_name = cluster_name.into();
+        self
+    }
+
+    /// Sets the hosted service name reported in [`ClusterInspectSnapshot`].
+    #[cfg(feature = "cluster-inspect")]
+    #[must_use]
+    pub fn with_service_name(mut self, service_name: impl Into<String>) -> Self {
+        self.service_name = service_name.into();
+        self
+    }
+
+    /// Sets the availability zone / environment label reported in [`ClusterInspectSnapshot`].
+    #[cfg(feature = "cluster-inspect")]
+    #[must_use]
+    pub fn with_az(mut self, az: impl Into<String>) -> Self {
+        self.az = az.into();
+        self
+    }
+
+    /// Sets the advertised IPv4/host label reported in [`ClusterInspectSnapshot`].
+    #[cfg(feature = "cluster-inspect")]
+    #[must_use]
+    pub fn with_advertised_ip(mut self, advertised_ip: impl Into<String>) -> Self {
+        self.advertised_ip = advertised_ip.into();
+        self
+    }
+
+    /// Sets the advertised application HTTP port reported in [`ClusterInspectSnapshot`].
+    #[cfg(feature = "cluster-inspect")]
+    #[must_use]
+    pub const fn with_app_port(mut self, app_port: u16) -> Self {
+        self.app_port = app_port;
+        self
+    }
+
+    /// Builds a unified [`ClusterInspectSnapshot`] consumable by `glommio-cluster-observer`
+    /// and Prometheus scrapers identically across bare-metal, Linux `io_uring`, and Tokio nodes.
+    #[cfg(feature = "cluster-inspect")]
+    pub async fn build_cluster_inspect_snapshot(&self) -> ClusterInspectSnapshot {
+        let uptime_ms = u64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let unix_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let admin_port = self.admin_config.effective_port(self.app_port).unwrap_or(0);
+        let admin_prefix = self.admin_config.prefix.clone();
+        let app_requests = self.metrics.requests_total.load(Ordering::Relaxed);
+        let service_name = if self.service_name.is_empty() {
+            String::from("actors-tokio")
+        } else {
+            self.service_name.clone()
+        };
+        let timeout = self.observer_timeout;
+
+        let mut node_id: u32 = 0;
+        #[cfg_attr(not(feature = "cluster"), allow(unused_mut))]
+        let mut node_epoch: u64 = 0;
+        let mut cluster_name = self.cluster_name.clone();
+        let mut cores: u16 = 1;
+        #[cfg_attr(not(feature = "cluster"), allow(unused_mut))]
+        let mut topology_epoch: u64 = 0;
+        let mut raft_state = RaftInspectState {
+            role: String::from("Standalone"),
+            term: 0,
+            leader_id: None,
+            commit_index: 0,
+            last_applied: 0,
+            snapshot_index: 0,
+            voters: Vec::new(),
+            is_voter: true,
+            awaiting_snapshot: false,
+        };
+        let mut members: Vec<SwimMemberInspect> = Vec::new();
+        #[cfg_attr(not(feature = "cluster"), allow(unused_mut))]
+        let mut tablets: Vec<TabletInspect> = Vec::new();
+        let mut actors: Option<ActorInspectState> = None;
+        #[cfg_attr(not(feature = "cluster"), allow(unused_mut))]
+        let mut captured_system = false;
+
+        #[cfg(feature = "cluster")]
+        if let Some(ref cluster) = self.cluster_observer
+            && let Ok(Ok(snap)) = tokio::time::timeout(timeout, cluster.observer_snapshot(4)).await
+        {
+            captured_system = true;
+            node_id = snap.node_id.as_u32();
+            node_epoch = snap.node_epoch.as_u64();
+            if cluster_name.is_empty() {
+                cluster_name = format!("cluster-{}", snap.cluster_id);
+            }
+            cores = u16::try_from(snap.local_system.shards.len())
+                .unwrap_or(u16::MAX)
+                .max(1);
+            topology_epoch = snap.topology_epoch.as_u64();
+            let cm = cluster.metrics();
+            actors = Some(ActorInspectState {
+                active_actors: snap.local_system.total_active_actors,
+                active_entities: snap.local_system.total_active_entities,
+                queued_messages: snap.local_system.total_queued_messages,
+                dead_letters: snap.local_system.total_dead_letters,
+                shards: cores,
+                crdt_keys: snap.crdt_keys,
+                active_inbound_connections: cm.active_inbound_connections,
+                outbound_links: cm.outbound_links,
+                frames_sent: cm.frames_sent,
+                frames_received: cm.frames_received,
+                route_redirects: cm.route_redirects,
+                quarantined_peers: cm.quarantined_peers,
+            });
+
+            let mut migrations = Vec::new();
+            if let Some(ref raft_provider) = self.raft_topology {
+                let rs = raft_provider.observer_snapshot();
+                raft_state = RaftInspectState {
+                    role: raft_role_str(rs.role).to_owned(),
+                    term: rs.term,
+                    leader_id: rs.leader_id.map(actor_core::NodeId::as_u32),
+                    commit_index: rs.commit_index,
+                    last_applied: rs.last_applied,
+                    snapshot_index: raft_provider.snapshot_index(),
+                    voters: rs.voters.iter().map(|n| n.as_u32()).collect(),
+                    is_voter: raft_provider.is_voter(),
+                    awaiting_snapshot: false,
+                };
+                migrations = rs.migrations;
+            } else if let Some(ref rs) = snap.raft {
+                let voters: Vec<u32> = rs.voters.iter().map(|n| n.as_u32()).collect();
+                let is_voter = voters.contains(&node_id);
+                raft_state = RaftInspectState {
+                    role: raft_role_str(rs.role).to_owned(),
+                    term: rs.term,
+                    leader_id: rs.leader_id.map(actor_core::NodeId::as_u32),
+                    commit_index: rs.commit_index,
+                    last_applied: rs.last_applied,
+                    snapshot_index: 0,
+                    voters,
+                    is_voter,
+                    awaiting_snapshot: false,
+                };
+                migrations = rs.migrations.clone();
+            } else {
+                raft_state.voters = vec![node_id];
+            }
+
+            tablets = snap
+                .tablet_owners
+                .iter()
+                .map(|(tid, owner)| {
+                    let mig = migrations.iter().find(|m| m.tablet == *tid);
+                    TabletInspect {
+                        tablet_id: tid.as_u32(),
+                        owner_node: owner.node.as_u32(),
+                        owner_shard: owner.shard.as_u16(),
+                        epoch: owner.epoch.as_u64(),
+                        state: if mig.is_some() {
+                            String::from("Draining")
+                        } else {
+                            String::from("Active")
+                        },
+                        migrating_to: mig.map(|m| m.to_node.as_u32()),
+                        key_count: 0,
+                        lsn: 0,
+                        last_s3_key: None,
+                        last_s3_etag: None,
+                    }
+                })
+                .collect();
+
+            for m in &snap.members {
+                let admin_base_url = if admin_port > 0 {
+                    Some(format!("http://{}:{admin_port}", m.addr.ip()))
+                } else {
+                    None
+                };
+                members.push(SwimMemberInspect {
+                    node_id: m.node_id.as_u32(),
+                    node_epoch: m.node_epoch.as_u64(),
+                    swim_addr: m.addr.to_string(),
+                    admin_base_url,
+                    status: member_status_str(m.status).to_owned(),
+                    incarnation: m.incarnation,
+                    num_shards: m.num_shards,
+                    phi: None,
+                });
+            }
+        }
+
+        if !captured_system {
+            if let Some(ref sys_handle) = self.sharded_observer
+                && let Ok(Ok(sys)) =
+                    tokio::time::timeout(timeout, sys_handle.observer_snapshot(4)).await
+            {
+                node_id = sys.node.as_u32();
+                cores = u16::try_from(sys.shards.len()).unwrap_or(u16::MAX).max(1);
+                actors = Some(ActorInspectState {
+                    active_actors: sys.total_active_actors,
+                    active_entities: sys.total_active_entities,
+                    queued_messages: sys.total_queued_messages,
+                    dead_letters: sys.total_dead_letters,
+                    shards: cores,
+                    ..Default::default()
+                });
+            }
+
+            #[cfg(feature = "cluster")]
+            if let Some(ref raft_provider) = self.raft_topology {
+                let rs = raft_provider.observer_snapshot();
+                raft_state = RaftInspectState {
+                    role: raft_role_str(rs.role).to_owned(),
+                    term: rs.term,
+                    leader_id: rs.leader_id.map(actor_core::NodeId::as_u32),
+                    commit_index: rs.commit_index,
+                    last_applied: rs.last_applied,
+                    snapshot_index: raft_provider.snapshot_index(),
+                    voters: rs.voters.iter().map(|n| n.as_u32()).collect(),
+                    is_voter: raft_provider.is_voter(),
+                    awaiting_snapshot: false,
+                };
+            }
+
+            if raft_state.voters.is_empty() {
+                raft_state.voters.push(node_id);
+            }
+        }
+
+        if cluster_name.is_empty() {
+            cluster_name = String::from("standalone");
+        }
+
+        if !members.iter().any(|m| m.node_id == node_id) {
+            let admin_base_url = if admin_port > 0 {
+                Some(format!("http://{}:{admin_port}", self.advertised_ip))
+            } else {
+                None
+            };
+            members.push(SwimMemberInspect {
+                node_id,
+                node_epoch,
+                swim_addr: format!("{}:0", self.advertised_ip),
+                admin_base_url,
+                status: String::from("Alive"),
+                incarnation: 0,
+                num_shards: cores,
+                phi: None,
+            });
+        }
+        members.sort_by_key(|m| m.node_id);
+
+        ClusterInspectSnapshot {
+            schema_version: CLUSTER_INSPECT_SCHEMA_VERSION,
+            cluster_name,
+            runtime: String::from("tokio"),
+            service_name,
+            node_id,
+            node_epoch,
+            arch: String::from(std::env::consts::ARCH),
+            az: self.az.clone(),
+            ipv4: self.advertised_ip.clone(),
+            app_port: self.app_port,
+            admin_port,
+            admin_prefix,
+            swim_port: 0,
+            raft_port: 0,
+            uptime_ms,
+            unix_secs,
+            cores,
+            nic_driver: String::from("tokio"),
+            s3_bucket: String::new(),
+            s3_endpoint: String::new(),
+            raft: raft_state,
+            members,
+            topology_epoch,
+            num_tablets: u32::try_from(tablets.len()).unwrap_or(u32::MAX),
+            tablets,
+            nvme: NvmeInspect::default(),
+            s3_ops: Vec::new(),
+            events: Vec::new(),
+            net_rx_packets: 0,
+            net_tx_packets: 0,
+            net_tx_drops: 0,
+            app_requests,
+            actors,
+        }
     }
 
     /// Returns a clone of the shared [`IngressMetrics`] handle.
@@ -1110,8 +1462,110 @@ where
     )
 }
 
+#[cfg(all(feature = "cluster", feature = "cluster-inspect"))]
+const fn raft_role_str(role: actor_core::RaftRole) -> &'static str {
+    match role {
+        actor_core::RaftRole::Leader => "Leader",
+        actor_core::RaftRole::Candidate => "Candidate",
+        actor_core::RaftRole::Follower => "Follower",
+    }
+}
+
+#[cfg(all(feature = "cluster", feature = "cluster-inspect"))]
+const fn member_status_str(status: actor_core::MemberStatus) -> &'static str {
+    match status {
+        actor_core::MemberStatus::Alive => "Alive",
+        actor_core::MemberStatus::Suspect => "Suspect",
+        actor_core::MemberStatus::Unreachable => "Unreachable",
+        actor_core::MemberStatus::Quarantined => "Quarantined",
+    }
+}
+
+/// Builds a `GET` [`MethodRouter`] serving a JSON [`ClusterInspectSnapshot`]
+/// (`<admin_prefix>/cluster`) compatible with `glommio-cluster-observer`.
+#[cfg(feature = "cluster-inspect")]
+pub fn cluster_inspect_route<S>(config: ActorObservabilityConfig) -> MethodRouter<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    get(move || {
+        let cfg = config.clone();
+        async move {
+            let snap = cfg.build_cluster_inspect_snapshot().await;
+            (StatusCode::OK, Json(snap))
+        }
+    })
+}
+
+/// Builds a `GET` [`MethodRouter`] serving unified Prometheus text exposition
+/// formatted by [`format_prometheus_metrics`] (`<admin_prefix>/metrics`).
+#[cfg(feature = "cluster-inspect")]
+pub fn cluster_inspect_metrics_route<S>(config: ActorObservabilityConfig) -> MethodRouter<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    get(move || {
+        let cfg = config.clone();
+        async move {
+            let snap = cfg.build_cluster_inspect_snapshot().await;
+            let body = format_prometheus_metrics(&snap);
+            (
+                StatusCode::OK,
+                [(header::CONTENT_TYPE, PROMETHEUS_CONTENT_TYPE)],
+                body,
+            )
+        }
+    })
+}
+
+/// Builds a `GET` [`MethodRouter`] serving a JSON [`HealthInspect`] readiness payload
+/// (`200 OK` when ready, `503 Service Unavailable` otherwise) at `<admin_prefix>/health`.
+#[cfg(feature = "cluster-inspect")]
+pub fn cluster_inspect_health_route<S>(config: ActorObservabilityConfig) -> MethodRouter<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    get(move || {
+        let cfg = config.clone();
+        async move {
+            let ok = cfg.check_readiness().is_ok();
+            let snap = cfg.build_cluster_inspect_snapshot().await;
+            let status = if ok {
+                StatusCode::OK
+            } else {
+                StatusCode::SERVICE_UNAVAILABLE
+            };
+            (status, Json(snap.health(ok)))
+        }
+    })
+}
+
+/// Builds a standalone Axum [`Router<S>`] exposing ONLY the unified [`glommio_cluster_inspect`]
+/// admin endpoints (`<prefix>/cluster`, `<prefix>/metrics`, `<prefix>/health`) whenever
+/// `config.admin_config.mode` is not [`AdminMode::Disabled`].
+///
+/// Ideal for binding a dedicated internal admin listener on port `9644`
+/// (`AdminConfig::dedicated(9644, "/_glommio")`) isolated from application traffic.
+#[cfg(feature = "cluster-inspect")]
+pub fn cluster_inspect_router<S>(config: ActorObservabilityConfig) -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    if matches!(config.admin_config.mode, AdminMode::Disabled) {
+        return Router::new();
+    }
+    let cluster_path = config.admin_config.cluster_path();
+    let metrics_path = config.admin_config.metrics_path();
+    let health_path = config.admin_config.health_path();
+    Router::new()
+        .route(&cluster_path, cluster_inspect_route(config.clone()))
+        .route(&metrics_path, cluster_inspect_metrics_route(config.clone()))
+        .route(&health_path, cluster_inspect_health_route(config))
+}
+
 /// Builds a standalone Axum [`Router<S>`] exposing `GET /healthz`, `GET /readyz`,
-/// `GET /metrics`, and `GET /observer` from `config`.
+/// `GET /metrics`, and `GET /observer` from `config` (plus `<admin_prefix>/{cluster,metrics,health}`
+/// when the `cluster-inspect` feature is enabled and `admin_config.mode` is [`AdminMode::SharedPort`]).
 ///
 /// Works on any stateful [`Router<S>`] before or after `.with_state(...)` via
 /// `app.merge(observability_router(cfg))` or `app.nest("/internal", observability_router(cfg))`,
@@ -1121,11 +1575,25 @@ pub fn observability_router<S>(config: ActorObservabilityConfig) -> Router<S>
 where
     S: Clone + Send + Sync + 'static,
 {
-    Router::new()
+    #[allow(unused_mut)]
+    let mut router = Router::new()
         .route("/healthz", healthz_route())
         .route("/readyz", readyz_route(config.clone()))
         .route("/metrics", metrics_route(config.clone()))
-        .route("/observer", observer_route(config))
+        .route("/observer", observer_route(config.clone()));
+    #[cfg(feature = "cluster-inspect")]
+    if matches!(config.admin_config.mode, AdminMode::SharedPort) {
+        let cluster_path = config.admin_config.cluster_path();
+        let metrics_path = config.admin_config.metrics_path();
+        let health_path = config.admin_config.health_path();
+        router = router
+            .route(&cluster_path, cluster_inspect_route(config.clone()))
+            .route(&health_path, cluster_inspect_health_route(config.clone()));
+        if metrics_path != "/metrics" {
+            router = router.route(&metrics_path, cluster_inspect_metrics_route(config));
+        }
+    }
+    router
 }
 
 fn method_router_for<S, H, T>(method: Method, handler: H) -> MethodRouter<S>
