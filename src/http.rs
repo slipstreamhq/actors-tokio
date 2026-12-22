@@ -39,7 +39,7 @@ use std::{
     time::{Instant as StdInstant, SystemTime, UNIX_EPOCH},
 };
 
-use ::http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, header};
+use ::http::{HeaderMap, Method, Request, Response, StatusCode, header};
 use actor_core::{
     AskError, CodecError, MAX_OBSERVER_TOP_ENTRIES, Partitioner, ReplyTo, SendError, TraceContext,
     TrySendError,
@@ -84,8 +84,10 @@ pub use glommio_cluster_inspect::{
     TabletInspect, format_prometheus_metrics,
 };
 
-/// Standard W3C Trace Context HTTP header name (`traceparent`).
-pub const TRACEPARENT_HEADER: &str = "traceparent";
+pub use trace_core::{
+    TRACEPARENT_HEADER, extract_or_new_trace_context, fresh_trace_context,
+    inject_traceparent_header,
+};
 
 /// Canonical Prometheus text exposition format `Content-Type` header value.
 pub const PROMETHEUS_CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
@@ -93,51 +95,6 @@ pub const PROMETHEUS_CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=ut
 const LATENCY_BUCKET_BOUNDS_US: [u64; 6] = [1_000, 5_000, 25_000, 100_000, 500_000, 2_500_000];
 const DEFAULT_OBSERVER_TOP_ENTRIES: usize = 16;
 const DEFAULT_OBSERVER_TIMEOUT: Duration = Duration::from_secs(2);
-
-static TRACE_SEQ: AtomicU64 = AtomicU64::new(1);
-
-#[inline]
-fn unix_nanos() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0x9E37_79B9_7F4A_7C15)
-}
-
-#[inline]
-fn fresh_span_seed() -> u64 {
-    let seq = TRACE_SEQ.fetch_add(1, Ordering::Relaxed);
-    seq ^ unix_nanos().rotate_left(17)
-}
-
-/// Generates a fresh sampled root W3C [`TraceContext`] with non-zero trace and span IDs.
-pub fn fresh_trace_context() -> TraceContext {
-    let seq_a = TRACE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let seq_b = TRACE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let nanos = unix_nanos();
-    TraceContext::new_root(seq_a ^ nanos, seq_b ^ nanos.rotate_left(29))
-}
-
-/// Extracts a W3C `traceparent` header into a child [`TraceContext`], or starts a fresh
-/// sampled root trace if the header is absent, non-UTF-8, or malformed.
-pub fn extract_or_new_trace_context(headers: &HeaderMap) -> TraceContext {
-    if let Some(raw) = headers
-        .get(TRACEPARENT_HEADER)
-        .and_then(|v| v.to_str().ok())
-        && let Ok(parent) = TraceContext::parse_traceparent(raw.trim())
-    {
-        return parent.child(fresh_span_seed());
-    }
-    fresh_trace_context()
-}
-
-/// Injects `trace` as a W3C `traceparent` header into `headers`.
-pub fn inject_traceparent_header(headers: &mut HeaderMap, trace: TraceContext) {
-    let formatted = trace.to_traceparent();
-    if let Ok(val) = HeaderValue::from_str(&formatted) {
-        headers.insert(HeaderName::from_static(TRACEPARENT_HEADER), val);
-    }
-}
 
 /// Axum request-parts extractor returning the active W3C [`TraceContext`].
 ///

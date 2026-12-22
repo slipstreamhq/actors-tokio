@@ -16,7 +16,7 @@ version      = "0.4.2"
 default         = []
 cluster         = ["actor-core/cluster", "tokio/net", "tokio/io-util", "tokio/sync", "dep:socket2"]
 cluster-inspect = ["http", "dep:glommio-cluster-inspect"]
-http            = ["tokio/net", "tokio/sync", "dep:axum", "dep:http", "dep:hyper", "dep:hyper-util", "dep:serde", "dep:serde_json", "dep:tower-layer", "dep:tower-service"]
+http            = ["tokio/net", "tokio/sync", "dep:axum", "dep:http", "dep:hyper", "dep:hyper-util", "dep:serde", "dep:serde_json", "dep:tower-layer", "dep:tower-service", "dep:trace-core"]
 macros     = ["actor-core/macros", "dep:actor-core-macros"]
 postcard   = ["actor-core/postcard"]
 serde-json = ["actor-core/serde-json"]
@@ -25,7 +25,7 @@ tls        = ["cluster", "dep:tokio-rustls", "dep:rustls", "dep:rustls-pki-types
 tracing    = ["actor-core/tracing", "dep:tracing"]
 
 [dependencies]
-actor-core        = { git = "https://github.com/slipstreamhq/actor-core", rev = "62fde16", features = ["std"] }
+actor-core        = { git = "https://github.com/slipstreamhq/actor-core", rev = "527cb08", features = ["std"] }
 actor-core-macros = { version = "0.2.0", optional = true }
 axum                    = { version = "0.8", default-features = false, features = ["json", "query"], optional = true }
 glommio-cluster-inspect = { git = "https://github.com/slipstreamhq/cluster-inspect.git", rev = "57ba523", optional = true }
@@ -41,6 +41,7 @@ tokio             = { version = "1", features = ["rt", "time"] }
 tokio-rustls      = { version = "0.26", default-features = false, features = ["ring", "tls12"], optional = true }
 tower-layer       = { version = "0.3", optional = true }
 tower-service     = { version = "0.3", optional = true }
+trace-core        = { git = "https://github.com/slipstreamhq/trace-core.git", rev = "6c02a55", features = ["std", "http"], optional = true }
 tracing           = { version = "0.1", optional = true }
 
 [dev-dependencies]
