@@ -19,7 +19,7 @@ pub use actor_core::cluster::{
 
 pub use self::{
     config::{ClusterConfig, ClusterTransport},
-    discovery::DnsSeedDiscovery,
+    discovery::{DnsSeedDiscovery, TokioDnsResolver},
     driver::{TokioClusterDriver, TokioRaftStateStorage},
     node::{
         ClusterGroupRouter, ClusterNode, ClusterObserverHandle, ClusterPublisher, ClusterSingleton,

@@ -1,27 +1,22 @@
 //! Tokio [`ClusterNode`] thin wrapper over [`actor_core::cluster::ClusterNodeCore`]
 //! plus local-disk [`LocalWalTabletTransfer`].
 
-use core::{fmt, future::Future, hash::Hash, marker::PhantomData, ops::Deref, time::Duration};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::Arc,
-};
+use core::{fmt, future::Future, hash::Hash, ops::Deref, time::Duration};
+use std::sync::Arc;
 
 use actor_core::{
-    Actor, AskError, Codec, DurableStateActor, DurableStateAdapter, DurableStateConfig,
-    EntityConfig, EnvelopeRemoteCodec, HashPartitioner, JournalError, Partitioner,
-    PersistenceConfig, PersistenceId, PersistentActor, PersistentActorAdapter, RegionId,
-    RemoteCodec, RemoteMessage, StateStore, TabletId, TabletTable, TabletWalEntityTransfer,
-    TopologyProvider, decode_tablet_state_batch, pack_tablet_state_batches,
+    Actor, AskError, Codec, DurableStateActor, DurableStateConfig, EntityConfig,
+    EnvelopeRemoteCodec, HashPartitioner, JournalError, Partitioner, PersistenceConfig,
+    PersistentActor, RegionId, RemoteCodec, RemoteMessage, StateStore, TabletTable,
+    TopologyProvider,
     cluster::{
-        BootstrapConfig, ClusterError, ClusterNodeCore, ClusterSingletonConfig,
-        NoopTabletStateTransfer, RaftClusterConfig, TabletExportFuture, TabletImportFuture,
+        BootstrapConfig, ClusterError, ClusterNodeCore, ClusterSingletonConfig, RaftClusterConfig,
         TabletStateTransfer,
     },
 };
 
 use crate::{
-    persistence::{LocalWalBundle, TokioSnapshotStore, TokioWal},
+    persistence::{LocalWalBundle, TokioWalBackend},
     remote::{
         config::ClusterConfig,
         driver::{TokioClusterDriver, TokioRaftStateStorage},
@@ -71,125 +66,10 @@ pub type ClusterPublisher =
 pub type ClusterGroupRouter<M, C> =
     actor_core::cluster::ClusterGroupRouter<M, C, TokioLocalRuntime, TokioClusterDriver>;
 
-/// Peer-to-peer tablet state transfer adapter for local [`TokioWal`] +
-/// [`TokioSnapshotStore`] persistent actor regions.
-pub struct LocalWalTabletTransfer<S, Ext, Match> {
-    extract: Ext,
-    matches_tablet: Match,
-    _marker: PhantomData<fn(&S)>,
-}
-
-impl<S, Ext, Match> fmt::Debug for LocalWalTabletTransfer<S, Ext, Match> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("LocalWalTabletTransfer").finish()
-    }
-}
-
-impl<S, Ext, Match> LocalWalTabletTransfer<S, Ext, Match>
-where
-    S: 'static,
-    Ext: for<'a> Fn(&'a S) -> (&'a TokioWal, &'a TokioSnapshotStore) + Send + Sync + 'static,
-    Match: Fn(&PersistenceId, TabletId, usize) -> bool + Send + Sync + 'static,
-{
-    /// Creates a [`LocalWalTabletTransfer`] extracting `(&TokioWal, &TokioSnapshotStore)`
-    /// from shard state `S` and matching entities to tablets via `matches_tablet`.
-    pub fn new(extract: Ext, matches_tablet: Match) -> Self {
-        Self {
-            extract,
-            matches_tablet,
-            _marker: PhantomData,
-        }
-    }
-}
-
-impl<S, Ext, Match> TabletStateTransfer<S> for LocalWalTabletTransfer<S, Ext, Match>
-where
-    S: 'static,
-    Ext: for<'a> Fn(&'a S) -> (&'a TokioWal, &'a TokioSnapshotStore) + Send + Sync + 'static,
-    Match: Fn(&PersistenceId, TabletId, usize) -> bool + Send + Sync + 'static,
-{
-    fn export_tablet<'a>(
-        &'a self,
-        state: &'a S,
-        tablet: TabletId,
-        num_tablets: usize,
-        max_chunk_bytes: usize,
-    ) -> TabletExportFuture<'a> {
-        Box::pin(async move {
-            let (wal, snapshots) = (self.extract)(state);
-            let exported_snaps = snapshots
-                .export_matching_snapshots(|pid| (self.matches_tablet)(pid, tablet, num_tablets))
-                .await
-                .map_err(|err| format!("snapshot export failed: {err}"))?;
-
-            let mut snap_seq_by_pid: BTreeMap<String, u64> = BTreeMap::new();
-            for snap in &exported_snaps {
-                snap_seq_by_pid.insert(snap.persistence_id.clone(), snap.seq_nr);
-            }
-
-            let raw_wal_entities = wal
-                .export_matching_entities(|pid| (self.matches_tablet)(pid, tablet, num_tablets))
-                .await
-                .map_err(|err| format!("WAL export failed: {err}"))?;
-
-            let mut seen_pids = BTreeSet::new();
-            let mut wal_entities = Vec::with_capacity(raw_wal_entities.len());
-            for mut ent in raw_wal_entities {
-                seen_pids.insert(ent.persistence_id.clone());
-                let snap_seq = snap_seq_by_pid
-                    .get(&ent.persistence_id)
-                    .copied()
-                    .unwrap_or(0);
-                let effective_deleted_to = ent.deleted_to.max(snap_seq);
-                ent.deleted_to = effective_deleted_to;
-                ent.events.retain(|ev| ev.seq_nr > effective_deleted_to);
-                wal_entities.push(ent);
-            }
-
-            for (pid, snap_seq) in snap_seq_by_pid {
-                if !seen_pids.contains(&pid) && snap_seq > 0 {
-                    wal_entities.push(TabletWalEntityTransfer {
-                        persistence_id: pid,
-                        deleted_to: snap_seq,
-                        events: Vec::new(),
-                    });
-                }
-            }
-
-            pack_tablet_state_batches(exported_snaps, wal_entities, max_chunk_bytes)
-                .map_err(|err| format!("tablet state batch pack failed: {err}"))
-        })
-    }
-
-    fn import_tablet_chunk<'a>(
-        &'a self,
-        state: &'a S,
-        _tablet: TabletId,
-        chunk: Vec<u8>,
-    ) -> TabletImportFuture<'a> {
-        Box::pin(async move {
-            let batch = decode_tablet_state_batch(&chunk)
-                .map_err(|err| format!("tablet state batch decode failed: {err}"))?;
-            let (wal, snapshots) = (self.extract)(state);
-            for snap in batch.snapshots {
-                let pid = PersistenceId::try_new(snap.persistence_id)
-                    .map_err(|err| format!("invalid snapshot persistence id: {err}"))?;
-                snapshots
-                    .import_raw(&pid, snap.seq_nr, snap.timestamp_ns, &snap.payload)
-                    .await
-                    .map_err(|err| format!("snapshot import failed: {err}"))?;
-            }
-            for ent in batch.wal_entities {
-                let pid = PersistenceId::try_new(ent.persistence_id)
-                    .map_err(|err| format!("invalid WAL persistence id: {err}"))?;
-                wal.import_entity_state(&pid, ent.deleted_to, ent.events)
-                    .await
-                    .map_err(|err| format!("WAL import failed: {err}"))?;
-            }
-            Ok(())
-        })
-    }
-}
+/// Peer-to-peer tablet state transfer adapter for local [`crate::TokioWal`] +
+/// [`crate::TokioSnapshotStore`] persistent actor regions.
+pub type LocalWalTabletTransfer<S, Ext, Match> =
+    actor_core::cluster::LocalWalTabletTransfer<TokioWalBackend, S, Ext, Match>;
 
 /// Running multi-shard Tokio peer-to-peer cluster node delegating protocol orchestration
 /// to [`ClusterNodeCore`] while managing the underlying [`ShardedSystem`] OS thread pool.
@@ -521,48 +401,31 @@ impl ClusterNode {
             .system()
             .local_wal_config()
             .map(|(dir, cfg)| (dir.clone(), cfg));
-        let prefix = format!("{region_name}:");
-        let transfer = LocalWalTabletTransfer::new(
-            |bundle: &LocalWalBundle| (bundle.wal(), bundle.snapshots()),
-            move |pid: &PersistenceId, tablet: TabletId, num_tablets: usize| {
-                pid.as_str()
-                    .strip_prefix(&prefix)
-                    .and_then(|raw| raw.parse::<Id>().ok())
-                    .is_some_and(|id| {
-                        HashPartitioner.shard_for(&id, num_tablets).as_usize() == tablet.as_usize()
-                    })
-            },
-        );
-        let codec_for_factory = codec.clone();
-        self.start_clustered_region_with_state_transfer(
-            RegionId::from_name(region_name),
-            topology,
-            entity_config,
-            HashPartitioner,
-            codec.clone(),
-            EnvelopeRemoteCodec::new(codec),
-            move |local_sys| {
-                let wal_cfg = wal_cfg.clone();
-                async move {
-                    if let Some((dir, cfg)) = wal_cfg {
-                        local_sys.ensure_local_wal(&dir, cfg).await
-                    } else if let Some(bundle) = local_sys.service::<LocalWalBundle>() {
-                        Ok((*bundle).clone())
-                    } else {
-                        Err(JournalError::Io(String::from(
-                            "no persistence backend configured — call ShardedSystem::builder(...).with_local_wal(dir, wal_config) first",
-                        )))
+        self.core
+            .start_persistent_region(
+                region_name,
+                topology,
+                entity_config,
+                persistence_config,
+                codec,
+                move |sys| {
+                    let local_sys = LocalActorSystem::from_core(sys);
+                    let wal_cfg = wal_cfg.clone();
+                    async move {
+                        if let Some((dir, cfg)) = wal_cfg {
+                            local_sys.ensure_local_wal(&dir, cfg).await
+                        } else if let Some(bundle) = local_sys.service::<LocalWalBundle>() {
+                            Ok((*bundle).clone())
+                        } else {
+                            Err(JournalError::Io(String::from(
+                                "no persistence backend configured — call ShardedSystem::builder(...).with_local_wal(dir, wal_config) first",
+                            )))
+                        }
                     }
-                }
-            },
-            move |id: &Id, bundle: &LocalWalBundle| {
-                let journal = bundle.typed_journal::<P::Event, C>(codec_for_factory.clone());
-                let snaps = bundle.typed_snapshots::<P::State, C>(codec_for_factory.clone());
-                PersistentActorAdapter::new(factory(id), journal, snaps, persistence_config)
-            },
-            transfer,
-        )
-        .await
+                },
+                factory,
+            )
+            .await
     }
 
     /// Starts a masterless clustered [`DurableStateActor`] region backed by any shared external
@@ -594,20 +457,17 @@ impl ClusterNode {
         SF: Fn(LocalActorSystem) -> SFut + Send + Sync + 'static,
         F: Fn(&Id) -> D + Send + Sync + 'static,
     {
-        self.start_clustered_region_with_state_transfer(
-            RegionId::from_name(region_name),
-            topology,
-            entity_config,
-            HashPartitioner,
-            codec.clone(),
-            EnvelopeRemoteCodec::new(codec),
-            store_init,
-            move |id: &Id, store: &S| {
-                DurableStateAdapter::new(factory(id), store.clone(), state_config)
-            },
-            NoopTabletStateTransfer,
-        )
-        .await
+        self.core
+            .start_state_region(
+                region_name,
+                topology,
+                entity_config,
+                state_config,
+                codec,
+                move |sys| store_init(LocalActorSystem::from_core(sys)),
+                factory,
+            )
+            .await
     }
 
     /// Starts a Raft lease-fenced Cluster Singleton with shard-local `!Send` state and
