@@ -25,8 +25,8 @@ tls        = ["cluster", "dep:tokio-rustls", "dep:rustls", "dep:rustls-pki-types
 tracing    = ["actor-core/tracing", "dep:tracing"]
 
 [dependencies]
-actor-core        = { git = "https://github.com/slipstreamhq/actor-core.git", rev = "42fafe0", features = ["std"] }
-actor-core-macros = { git = "https://github.com/slipstreamhq/actor-core.git", rev = "42fafe0", optional = true }
+actor-core        = { git = "https://github.com/slipstreamhq/actor-core.git", rev = "f5a69aa", features = ["std"] }
+actor-core-macros = { git = "https://github.com/slipstreamhq/actor-core.git", rev = "f5a69aa", optional = true }
 axum                    = { version = "0.8", default-features = false, features = ["json", "query"], optional = true }
 glommio-cluster-inspect = { git = "https://github.com/slipstreamhq/cluster-inspect.git", rev = "57ba523", optional = true }
 http                    = { version = "1", optional = true }
