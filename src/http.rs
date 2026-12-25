@@ -74,6 +74,9 @@ use crate::remote::{ClusterError, ClusterObserverHandle, RaftTopologyProvider};
 pub use ::http as http_types;
 /// Re-export of the [`axum`] crate used by this integration layer.
 pub use axum;
+/// Re-export of the Tier 0 `#![no_std]` [`http1_core`] crate for portable HTTP routers
+/// and request/response value types.
+pub use http1_core;
 /// Re-export of the Tier 0 [`glommio_cluster_inspect`] schema and Prometheus formatter
 /// (enabled via the opt-in `cluster-inspect` Cargo feature).
 #[cfg(feature = "cluster-inspect")]
@@ -1842,6 +1845,116 @@ where
             ),
         )
     }
+}
+
+/// Default maximum request body size enforced by [`portable_router_to_axum`] (4 MiB).
+pub const DEFAULT_PORTABLE_MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
+
+/// Converts an Axum [`Request<Body>`] into a portable [`http1_core::OwnedHttpRequest`],
+/// enforcing `max_body_bytes` (`413 Payload Too Large`) and `http1-core` header limits
+/// (`431 Request Header Fields Too Large` / `400 Bad Request`).
+pub async fn owned_request_from_axum(
+    req: Request<Body>,
+    max_body_bytes: usize,
+) -> Result<http1_core::OwnedHttpRequest, ActorHttpError> {
+    let (parts, body) = req.into_parts();
+    let method = parts.method.as_str().to_owned();
+    let raw_path = parts
+        .uri
+        .path_and_query()
+        .map_or("/", |pq| pq.as_str())
+        .to_owned();
+
+    let mut headers = http1_core::HeaderMap::new();
+    for (name, val) in &parts.headers {
+        let Ok(val_str) = val.to_str() else {
+            continue;
+        };
+        if let Err(err) = headers.try_append(name.as_str(), val_str) {
+            return match err {
+                http1_core::Http1Error::HeaderTooLarge { .. } => Err(ActorHttpError::new(
+                    StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
+                    "too many HTTP request headers",
+                )),
+                other => Err(ActorHttpError::bad_request(format!(
+                    "invalid HTTP request header: {other}"
+                ))),
+            };
+        }
+    }
+
+    let bytes = axum::body::to_bytes(body, max_body_bytes)
+        .await
+        .map_err(|err| {
+            let msg = err.to_string();
+            if msg.contains("length limit") {
+                ActorHttpError::new(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    format!("request body exceeded limit of {max_body_bytes} bytes"),
+                )
+            } else {
+                ActorHttpError::bad_request(format!("failed to read request body: {msg}"))
+            }
+        })?;
+
+    Ok(http1_core::OwnedHttpRequest::new(method, raw_path, bytes.to_vec()).with_headers(headers))
+}
+
+/// Converts a portable [`http1_core::HttpResponse`] into an Axum [`Response<Body>`],
+/// preserving numeric status code, `Content-Type`, and all non-framing headers (including
+/// multi-value headers such as `Set-Cookie`).
+#[must_use]
+pub fn http_response_into_axum(resp: http1_core::HttpResponse) -> Response<Body> {
+    let status =
+        StatusCode::from_u16(resp.status_code()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let mut out = Response::new(Body::from(resp.body));
+    *out.status_mut() = status;
+
+    let content_type = ::http::HeaderValue::from_str(resp.content_type)
+        .unwrap_or_else(|_| ::http::HeaderValue::from_static("application/octet-stream"));
+    out.headers_mut().insert(header::CONTENT_TYPE, content_type);
+
+    for (name, value) in resp.headers.iter() {
+        if name.eq_ignore_ascii_case("content-length")
+            || name.eq_ignore_ascii_case("transfer-encoding")
+            || name.eq_ignore_ascii_case("connection")
+            || name.eq_ignore_ascii_case("content-type")
+        {
+            continue;
+        }
+        if let (Ok(hname), Ok(hval)) = (
+            ::http::header::HeaderName::from_bytes(name.as_bytes()),
+            ::http::HeaderValue::from_str(value),
+        ) {
+            out.headers_mut().append(hname, hval);
+        }
+    }
+    out
+}
+
+/// Mounts a `#![no_std]` [`http1_core::SendPortableRouter<S>`] directly onto an Axum
+/// [`Router`], preserving path parameters, wildcard routes, portable middleware, `HEAD`
+/// fallback, `405 Allow` headers, and bounded request body enforcement (`max_body_bytes`).
+///
+/// The returned [`Router`] composes seamlessly with [`ActorRouterExt::with_actor_tracing`]
+/// and [`ActorRouterExt::with_actor_observability`].
+pub fn portable_router_to_axum<S: Send + Sync + 'static>(
+    router: Arc<http1_core::SendPortableRouter<S>>,
+    state: Arc<S>,
+    max_body_bytes: usize,
+) -> Router {
+    Router::new().fallback(move |req: Request<Body>| {
+        let router = Arc::clone(&router);
+        let state = Arc::clone(&state);
+        async move {
+            let owned = match owned_request_from_axum(req, max_body_bytes).await {
+                Ok(owned) => owned,
+                Err(err) => return err.into_response(),
+            };
+            let resp = router.dispatch(owned, &state).await;
+            http_response_into_axum(resp)
+        }
+    })
 }
 
 /// Handle to a running Axum HTTP server launched by [`ActorHttpServer`].

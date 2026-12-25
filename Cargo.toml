@@ -16,7 +16,7 @@ version      = "0.5.0"
 default         = []
 cluster         = ["actor-core/cluster", "tokio/net", "tokio/io-util", "tokio/sync", "dep:socket2"]
 cluster-inspect = ["http", "dep:glommio-cluster-inspect"]
-http            = ["tokio/net", "tokio/sync", "dep:axum", "dep:http", "dep:hyper", "dep:hyper-util", "dep:serde", "dep:serde_json", "dep:tower-layer", "dep:tower-service", "dep:trace-core"]
+http            = ["tokio/net", "tokio/sync", "dep:axum", "dep:http", "dep:http1-core", "dep:hyper", "dep:hyper-util", "dep:serde", "dep:serde_json", "dep:tower-layer", "dep:tower-service", "dep:trace-core"]
 macros     = ["actor-core/macros", "dep:actor-core-macros"]
 postcard   = ["actor-core/postcard"]
 serde-json = ["actor-core/serde-json"]
@@ -25,11 +25,12 @@ tls        = ["cluster", "dep:tokio-rustls", "dep:rustls", "dep:rustls-pki-types
 tracing    = ["actor-core/tracing", "dep:tracing"]
 
 [dependencies]
-actor-core        = { git = "https://github.com/slipstreamhq/actor-core.git", rev = "d085c9a", features = ["std"] }
-actor-core-macros = { git = "https://github.com/slipstreamhq/actor-core.git", rev = "d085c9a", optional = true }
+actor-core        = { git = "https://github.com/slipstreamhq/actor-core.git", rev = "c26654c", features = ["std"] }
+actor-core-macros = { git = "https://github.com/slipstreamhq/actor-core.git", rev = "c26654c", optional = true }
 axum                    = { version = "0.8", default-features = false, features = ["json", "query"], optional = true }
 glommio-cluster-inspect = { git = "https://github.com/slipstreamhq/cluster-inspect.git", rev = "57ba523", optional = true }
 http                    = { version = "1", optional = true }
+http1-core              = { git = "https://github.com/slipstreamhq/http1-core.git", rev = "361ab8a", default-features = false, optional = true }
 hyper             = { version = "1", default-features = false, features = ["http1", "http2", "server"], optional = true }
 hyper-util        = { version = "0.1", default-features = false, features = ["server-auto", "server-graceful", "tokio"], optional = true }
 rustls            = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }

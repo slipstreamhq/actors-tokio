@@ -102,11 +102,12 @@ pub use crate::tls::{TokioTlsReadHalf, TokioTlsStream, TokioTlsWriteHalf};
 #[cfg(all(feature = "http", not(loom)))]
 pub use crate::http::{
     ActorHttpError, ActorHttpServer, ActorHttpServerHandle, ActorObservabilityConfig,
-    ActorRouterExt, ActorTraceLayer, ActorTraceService, ExtraMetricsFn, ExtractedTrace,
-    IngressMetrics, IngressMetricsLayer, IngressMetricsService, IntoHttpError,
-    PROMETHEUS_CONTENT_TYPE, ReadinessCheckFn, ReadinessState, TRACEPARENT_HEADER,
-    extract_or_new_trace_context, fresh_trace_context, healthz_route, inject_traceparent_header,
-    metrics_route, observability_router, observer_route, readyz_route,
+    ActorRouterExt, ActorTraceLayer, ActorTraceService, DEFAULT_PORTABLE_MAX_BODY_BYTES,
+    ExtraMetricsFn, ExtractedTrace, IngressMetrics, IngressMetricsLayer, IngressMetricsService,
+    IntoHttpError, PROMETHEUS_CONTENT_TYPE, ReadinessCheckFn, ReadinessState, TRACEPARENT_HEADER,
+    extract_or_new_trace_context, fresh_trace_context, healthz_route, http_response_into_axum,
+    http1_core, inject_traceparent_header, metrics_route, observability_router, observer_route,
+    owned_request_from_axum, portable_router_to_axum, readyz_route,
 };
 #[cfg(all(feature = "cluster-inspect", not(loom)))]
 pub use crate::http::{
@@ -325,12 +326,12 @@ pub mod prelude {
     #[cfg(all(feature = "http", not(loom)))]
     pub use crate::{
         ActorHttpError, ActorHttpServer, ActorHttpServerHandle, ActorObservabilityConfig,
-        ActorRouterExt, ActorTraceLayer, ActorTraceService, ExtraMetricsFn, ExtractedTrace,
-        IngressMetrics, IngressMetricsLayer, IngressMetricsService, IntoHttpError,
-        PROMETHEUS_CONTENT_TYPE, ReadinessCheckFn, ReadinessState, TRACEPARENT_HEADER,
-        extract_or_new_trace_context, fresh_trace_context, healthz_route,
-        inject_traceparent_header, metrics_route, observability_router, observer_route,
-        readyz_route,
+        ActorRouterExt, ActorTraceLayer, ActorTraceService, DEFAULT_PORTABLE_MAX_BODY_BYTES,
+        ExtraMetricsFn, ExtractedTrace, IngressMetrics, IngressMetricsLayer, IngressMetricsService,
+        IntoHttpError, PROMETHEUS_CONTENT_TYPE, ReadinessCheckFn, ReadinessState,
+        TRACEPARENT_HEADER, extract_or_new_trace_context, fresh_trace_context, healthz_route,
+        http_response_into_axum, inject_traceparent_header, metrics_route, observability_router,
+        observer_route, owned_request_from_axum, portable_router_to_axum, readyz_route,
     };
     #[cfg(all(feature = "cluster-inspect", not(loom)))]
     pub use crate::{

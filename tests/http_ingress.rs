@@ -1276,3 +1276,150 @@ async fn unified_cluster_inspect_reports_raft_tablets_and_swim_members() {
 
     node.shutdown().await;
 }
+
+#[tokio::test]
+async fn portable_router_mounts_on_axum_preserving_headers_head_405_and_body_limits() {
+    use std::sync::atomic::AtomicUsize;
+
+    use actors_tokio::{
+        http::http1_core::{
+            HttpResponse as PortableHttpResponse, RouteContext, SendHttpFuture,
+            SendPortableMiddleware, SendPortableNext, SendPortableRouter,
+        },
+        portable_router_to_axum,
+    };
+
+    struct TagMiddleware;
+    impl SendPortableMiddleware<AtomicUsize> for TagMiddleware {
+        fn handle<'a>(
+            &'a self,
+            ctx: RouteContext,
+            state: &'a AtomicUsize,
+            next: SendPortableNext<'a, AtomicUsize>,
+        ) -> SendHttpFuture<'a> {
+            Box::pin(async move {
+                state.fetch_add(1, Ordering::Relaxed);
+                let mut resp = next.run(ctx).await;
+                let _ = resp.headers.try_insert("X-Portable", "tokio-axum");
+                // Smuggled framing header must be stripped by bridge.
+                let _ = resp.headers.try_insert("Content-Length", "99999");
+                resp
+            })
+        }
+    }
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let portable = Arc::new(
+        SendPortableRouter::<AtomicUsize>::new()
+            .layer(TagMiddleware)
+            .get("/items/:id", |ctx, _st| async move {
+                let id = ctx.param("id").unwrap_or("").to_owned();
+                let q = ctx.query_param("view").unwrap_or("").to_owned();
+                let req_id = ctx.header("x-request-id").unwrap_or("").to_owned();
+                PortableHttpResponse::ok_text(format!("{id}:{q}:{req_id}"))
+                    .try_with_appended_header("Set-Cookie", "k1=v1")
+                    .unwrap()
+                    .try_with_appended_header("Set-Cookie", "k2=v2")
+                    .unwrap()
+            })
+            .post("/echo", |ctx, _st| async move {
+                PortableHttpResponse::created_json(ctx.body().to_vec())
+            })
+            .get("/static/*path", |ctx, _st| async move {
+                let p = ctx.param("path").unwrap_or("").to_owned();
+                PortableHttpResponse::ok_text(p)
+            }),
+    );
+
+    let app = portable_router_to_axum(portable, Arc::clone(&calls), 32).with_actor_tracing();
+
+    // Param + query + request header + multi-value response headers + outer ActorTraceLayer.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::get("/items/42?view=full")
+                .header("x-request-id", "req-9")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers().get("x-portable").unwrap().to_str().unwrap(),
+        "tokio-axum"
+    );
+    assert!(resp.headers().get(TRACEPARENT_HEADER).is_some());
+    assert_ne!(
+        resp.headers()
+            .get(header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok()),
+        Some("99999")
+    );
+    let cookies: Vec<&str> = resp
+        .headers()
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .map(|v| v.to_str().unwrap())
+        .collect();
+    assert_eq!(cookies, vec!["k1=v1", "k2=v2"]);
+    assert_eq!(body_text(resp).await, "42:full:req-9");
+
+    // Automatic HEAD fallback strips body cleanly.
+    let head = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::HEAD)
+                .uri("/static/a/b/c.js")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(head.status(), StatusCode::OK);
+    assert_eq!(body_text(head).await, "");
+
+    // 405 Method Not Allowed carries Allow header.
+    let bad_method = app
+        .clone()
+        .oneshot(
+            Request::delete("/items/42")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_method.status(), StatusCode::METHOD_NOT_ALLOWED);
+    let allow = bad_method
+        .headers()
+        .get(header::ALLOW)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(allow.contains("GET") && allow.contains("HEAD"));
+
+    // Bounded POST body succeeds under limit and fails with 413 over limit.
+    let ok_post = app
+        .clone()
+        .oneshot(
+            Request::post("/echo")
+                .body(Body::from(r#"{"ok":true}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_post.status(), StatusCode::CREATED);
+    assert_eq!(body_text(ok_post).await, r#"{"ok":true}"#);
+
+    let too_big = app
+        .oneshot(
+            Request::post("/echo")
+                .body(Body::from(vec![b'z'; 64]))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(too_big.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(calls.load(Ordering::Relaxed), 3);
+}
